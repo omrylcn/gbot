@@ -1,5 +1,7 @@
 # Memory Architecture
 
+> Bu belge Faz 22 tasarımını anlatır. [Hibrit bellek ve geçiş rehberi](hybrid-memory.md) güncel akışı ve SQLite v30 değişikliklerini kapsar.
+
 GBot'un hafıza katmanı — şu an nasıl çalışıyor, planda ne var, araştırmaya
 göre ne eklenebilir. Faz 22A→22I (v1.16.0–v1.25.1) ile inşa edilen bu
 katman, A-Mem akademik temeli ve Engram open-source çizgisiyle %95

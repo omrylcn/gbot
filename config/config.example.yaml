@@ -106,7 +106,8 @@ background:
 memory:
   enabled: true
   model: ""                          # extraction LLM — empty = assistant.model
-  extraction_every_n: 5              # extract facts every N user messages
+  schema_path: workspace/memory_schema.md
+  extraction_every_n: 5              # completed user turns per batch, flush remainder on close
   max_facts_per_user: 500
   embedding:
     provider: "openrouter"           # openrouter | local

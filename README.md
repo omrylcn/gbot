@@ -28,7 +28,7 @@ You ──► chat / Telegram / WhatsApp / REPL
 - [Authentication](#authentication) — disabled by default; how to turn it on
 - [Users & CLI](#users--cli) — adding users, login, REPL, slash commands
 - [Channels](#channels) — Telegram (recommended), WhatsApp (optional)
-- [Memory Layer](#memory-layer) — typed facts, AUDN updates, semantic retrieval
+- [Memory Layer](#memory-layer) — typed facts, AUDN updates, hybrid retrieval
 - [Tools](#tools) — what the agent can do
 - [Background Tasks](#background-tasks) — delegation, cron, reminders
 - [REST API](#rest-api) — endpoints reference
@@ -162,7 +162,7 @@ channels:
     enabled: false             # opt-in (requires WAHA, see Channels section)
 
 memory:
-  enabled: true                # typed-fact extraction, AUDN updates, semantic retrieval
+  enabled: true                # typed-fact extraction, AUDN updates, hybrid retrieval
   embedding:
     provider: "openrouter"
     model: "google/gemini-embedding-001"
@@ -375,43 +375,37 @@ WhatsApp is **opt-in** and meant for advanced users. Skip it on first install.
 
 ## Memory Layer
 
-The agent remembers things about each user across sessions. Three layers:
+The agent keeps an optional task in the current session. It can also recall
+user-specific facts across sessions. See the [architecture and upgrade guide](docs/hybrid-memory.md)
+before opening an existing database.
 
-| Layer | What | Where |
-|-------|------|-------|
-| **Notes / preferences** | Explicit, written by tools (`save_user_note`, `set_user_preference`) | `user_notes` table |
-| **Facts** | Typed atomic facts auto-extracted from conversation | `memory_facts` + `vec_memory_facts` (sqlite-vec) |
-| **Relations** | Entity → relation → entity (e.g. `Ali → works_at → Acme`) | `memory_relations` |
+| Scope | Stored data | Lifetime |
+|---|---|---|
+| Session | Goal, constraints and reference IDs in the optional `task` field | Until cleared or closed |
+| Conversation | Messages and a queue of completed turns | Extraction acknowledges a batch only when its writes commit |
+| User | Notes, preferences, typed facts and their supporting links | Subject to updates, inhibition and archival |
+| Derived views | Search indexes and optional entity pages | Rebuilt from underlying evidence |
 
-### How extraction works (AUDN)
+The worker processes each group of `memory.extraction_every_n` user turns
+(default 5) and flushes the remainder on close. It validates links against the
+[editable schema](workspace/memory_schema.md) and applies ADD, UPDATE, DELETE
+or NOOP. A failed transaction leaves the inputs available for retry.
 
-Every N messages (default 5) the agent extracts facts from recent conversation, embeds them, and runs an **AUDN** decision against existing facts:
-
-- **ADD** — new fact, no overlap with existing
-- **UPDATE** — supersedes an old fact (e.g. "moved to Ankara" replaces "lives in Istanbul")
-- **DELETE** — invalidates an old fact without replacement
-- **NOOP** — already known
-
-### How retrieval works
-
-When building context for a new message, GBot does a 2-stage search:
-
-1. **Semantic search** — embed the user's message, find top-20 candidates via cosine distance
-2. **Re-rank** — `final_score = similarity × recency × access_frequency × confidence`
-
-Top 10 facts are injected into the system prompt. `access_count` is incremented for retrieved facts (so frequently-relevant facts surface faster).
+Retrieval combines SQLite FTS5 and vector search by rank, prioritizes exact
+fact IDs and filters by user and visibility. The agent refreshes memory after
+a tool call if that user's memory revision changed.
 
 ### Memory tools the agent can call
 
 ```
-search_memory(query)    — semantic search of facts
+search_memory(query)    — hybrid search of facts
 forget_fact(query)      — invalidate the closest matching fact
 what_do_you_know()      — list everything I know about you, by category
 ```
 
-Disable everything with `memory.enabled: false` if you don't want it.
-
-> **Cost:** ~$0.15/month for personal use (gemini-embedding-001 via OpenRouter). The embedding model is configurable.
+Set `memory.enabled: false` to disable automatic extraction and recall.
+To review a potential procedure without saving it, run
+`gbot memory reflect "topic" --user-id owner`.
 
 ---
 
@@ -577,7 +571,8 @@ tests/                           # 337 unit tests + integration + e2e
 | `users` · `user_channels` · `api_keys` | Identity + auth |
 | `sessions` · `messages` | Conversations |
 | `agent_memory` · `user_notes` | Long-term + temporal memory |
-| `memory_facts` · `vec_memory_facts` · `memory_relations` · `memory_processing_log` | Faz 22 memory layer |
+| `memory_facts` · `vec_memory_facts` · `memory_relations` · `memory_processing_log` | User facts, embeddings, relations and extraction logs |
+| `memory_turns` · `memory_evidence` · `memory_terms` · `memory_revisions` | Queued turns, supporting facts, lexical index and context revisions |
 | `background_tasks` · `task_executions` | Scheduling |
 | `system_events` | WS / API event delivery queue |
 
