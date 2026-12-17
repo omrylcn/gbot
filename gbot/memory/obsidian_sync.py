@@ -17,12 +17,12 @@ from __future__ import annotations
 
 import json
 import re
-from datetime import datetime
+from hashlib import sha256
 from pathlib import Path
+from tempfile import NamedTemporaryFile
 from typing import Any
 
 from loguru import logger
-
 
 _SLUG_RE = re.compile(r"[^A-Za-z0-9._-]+")
 
@@ -38,8 +38,8 @@ class ObsidianSyncer:
     """Writes entity pages to a local Obsidian vault.
 
     The class doesn't own scheduling — it's invoked by the cron
-    scheduler or the admin endpoint. Idempotent: re-running overwrites
-    existing files when content changes, otherwise no-ops.
+    scheduler or the admin endpoint. Only unmodified managed exports
+    may be replaced. Human edits are reported as conflicts.
     """
 
     def __init__(self, db: Any, config: Any) -> None:
@@ -87,6 +87,9 @@ class ObsidianSyncer:
                 # First writer wins so the most-specific canonical sticks
                 # when two pages share a surface form.
                 link_map.setdefault(surf.strip(), canonical)
+        manifest = target / ".gbot-exports.json"
+        managed = json.loads(manifest.read_text(encoding="utf-8")) if manifest.exists() else {}
+        conflicts = []
         written = 0
         skipped = 0
         for page in pages:
@@ -97,11 +100,23 @@ class ObsidianSyncer:
             fname = _slugify(entity) + ".md"
             path = target / fname
             content = self._render(user_id, page, link_map=link_map)
-            if path.exists() and path.read_text(encoding="utf-8") == content:
-                skipped += 1
+            if path.is_symlink():
+                conflicts.append(fname)
                 continue
-            path.write_text(content, encoding="utf-8")
+            if path.exists():
+                old = path.read_bytes()
+                identity = [user_id, entity, sha256(old).hexdigest()]
+                if managed.get(fname) != identity:
+                    conflicts.append(fname)
+                    continue
+                if old == content.encode():
+                    skipped += 1
+                    continue
+            _replace(path, content)
+            managed[fname] = [user_id, entity, sha256(content.encode()).hexdigest()]
             written += 1
+        if written:
+            _replace(manifest, json.dumps(managed, ensure_ascii=False, sort_keys=True))
 
         logger.info(
             f"obsidian_sync({user_id}): {written} written, "
@@ -113,6 +128,7 @@ class ObsidianSyncer:
             "deleted": 0,
             "enabled": True,
             "vault_dir": str(target),
+            "conflicts": conflicts,
         }
 
     @staticmethod
@@ -139,14 +155,12 @@ class ObsidianSyncer:
         if not isinstance(source_facts, list):
             source_facts = []
 
-        ts = datetime.utcnow().isoformat()
         entity = page.get("entity_canonical", "")
         frontmatter = (
             "---\n"
             f"tags: [gbot-memory, {_slugify(user_id)}]\n"
             f"entity: {entity}\n"
             f"compiled_at: {compiled_at or 'unknown'}\n"
-            f"synced_at: {ts}\n"
             f"source_facts: {json.dumps(source_facts)}\n"
             "---\n\n"
         )
@@ -156,6 +170,13 @@ class ObsidianSyncer:
         if not body.endswith("\n"):
             body += "\n"
         return frontmatter + body
+
+
+def _replace(path: Path, content: str) -> None:
+    """Publish a complete UTF-8 file on the same filesystem."""
+    with NamedTemporaryFile(dir=path.parent, delete=False) as tmp:
+        tmp.write(content.encode())
+    Path(tmp.name).replace(path)
 
 
 def _inject_wikilinks(

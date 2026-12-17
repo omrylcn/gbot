@@ -376,7 +376,7 @@ class MemoryService:
             raise ValueError("Relations require supporting facts")
         # Invalid output must not acknowledge the turn or shift fact_index values.
         if not isinstance(facts, list) or not isinstance(relations, list):
-            raise ValueError("Invalid extraction arrays")
+            raise TypeError("Invalid extraction arrays")
         for fact in facts:
             if not isinstance(fact["content"], str) or not fact["content"].strip():
                 raise ValueError("Empty fact")

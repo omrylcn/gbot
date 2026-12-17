@@ -924,3 +924,22 @@ def _resolve_fact_id(db, prefix: str) -> str | None:
     if len(rows) > 1:
         console.print(f"[red]Ambiguous prefix:[/red] {prefix} matches multiple")
     return None
+
+
+@memory_app.command("reflect")
+def memory_reflect(topic: str, user_id: str = "owner") -> None:
+    """Send matching episodes to the configured model for a read-only proposal."""
+    from gbot.core.config.loader import load_config
+    from gbot.core.providers import llm
+    from gbot.memory.reflection import reflect
+
+    config = load_config()
+    if not config.memory.enabled:
+        raise typer.BadParameter("Memory is disabled")
+    llm.setup_provider(config)
+    model = config.memory.model or config.assistant.model
+    proposal = asyncio.run(reflect(_open_db(), user_id, topic, model))
+    if proposal:
+        console.print_json(proposal.model_dump_json())
+    else:
+        console.print("No supported proposal across multiple sessions.")

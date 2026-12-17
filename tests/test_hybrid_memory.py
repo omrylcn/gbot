@@ -123,3 +123,41 @@ async def test_task_reuse_clear_and_isolation(db, monkeypatch):
         await runner.process("v", "api", "continue", sid)
     db.end_session(sid)
     assert "TR only" not in str(db.next_turns("u", sid, 10))
+
+
+async def test_reflection_requires_independent_support_and_is_read_only(db, monkeypatch):
+    from gbot.memory.reflection import reflect
+
+    llm = AsyncMock(return_value=AIMessage(content='{"procedure":"compare","evidence":["a","b"]}'))
+    monkeypatch.setattr("gbot.core.providers.llm.achat", llm)
+    db.add_fact("a", "u", "E17 timeout", fact_type="episodic", source_session="s1")
+    db.add_fact("b", "u", "E17 retried", fact_type="episodic", source_session="s1")
+    assert await reflect(db, "u", "E17", "test") is None
+    llm.assert_not_awaited()
+    db.add_fact("c", "u", "E17 timeout again", fact_type="episodic", source_session="s2")
+    revision = db.memory_revision("u")
+    assert await reflect(db, "u", "E17", "test") is None
+    llm.return_value = AIMessage(content='{"procedure":"compare","evidence":["a","fake"]}')
+    assert await reflect(db, "u", "E17", "test") is None
+    llm.return_value = AIMessage(content='{"procedure":"compare","evidence":["a","c"]}')
+    assert (await reflect(db, "u", "E17", "test")).procedure == "compare"
+    assert db.memory_revision("u") == revision
+
+
+def test_obsidian_sync_preserves_manual_edits(db, tmp_path):
+    from gbot.memory.obsidian_sync import ObsidianSyncer
+
+    cfg = Config().memory
+    cfg.obsidian_sync.enabled = True
+    cfg.obsidian_sync.vault_path = str(tmp_path)
+    syncer = ObsidianSyncer(db, cfg)
+    db.upsert_entity_page("u", "Omnelo", "v1")
+    assert syncer.run("u")["written"] == 1
+    assert syncer.run("u")["written"] == 0
+    db.upsert_entity_page("u", "Omnelo", "v2")
+    assert syncer.run("u")["written"] == 1
+    path = syncer.vault_dir("u") / "Omnelo.md"
+    path.write_text("human edit")
+    db.upsert_entity_page("u", "Omnelo", "v3")
+    assert syncer.run("u")["conflicts"] == ["Omnelo.md"]
+    assert path.read_text() == "human edit"

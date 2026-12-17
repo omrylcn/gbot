@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+from typing import Annotated
+
 from fastapi import APIRouter, Depends, HTTPException, Query, Request
 from loguru import logger
 
@@ -151,7 +153,7 @@ async def session_stats(
 @router.post("/session/{session_id}/end")
 async def end_session(
     session_id: str,
-    runner: GraphRunner = Depends(get_runner),
+    runner: Annotated[GraphRunner, Depends(get_runner)],
     summary: str | None = None,
     current_user: str = Depends(get_current_user),
     db: MemoryStore = Depends(get_db),
