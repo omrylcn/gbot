@@ -26,7 +26,7 @@ The extractor returns a single JSON object:
     }
   ],
   "relations": [
-    {"source": "<entity>", "relation": "<relation>", "target": "<entity>"}
+    {"fact_index": 0, "source": "<entity>", "relation": "<relation>", "target": "<entity>"}
   ]
 }
 ```
@@ -89,6 +89,9 @@ Tone facts age very slowly; the decay table reflects that.
 ---
 
 ## Relations vocabulary
+
+Every relation must reference its supporting fact in this response via
+a zero-based `fact_index`. Emit the supporting fact even for persistent bonds.
 
 Use one of these standard relations whenever possible. Custom relations
 are accepted but discouraged — they fragment the graph.

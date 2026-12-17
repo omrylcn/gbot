@@ -1,0 +1,143 @@
+"""Exercise the runner and the memory writer against real SQLite."""
+
+import asyncio
+from unittest.mock import AsyncMock, Mock
+
+import pytest
+
+from gbot.agent.runner import GraphRunner
+from gbot.core.config import Config
+from gbot.memory.extraction import MemoryService
+from gbot.memory.store import MemoryStore
+
+
+@pytest.fixture
+def db(tmp_path):
+    store = MemoryStore(str(tmp_path / "memory.db"))
+    store.get_or_create_user("u", "Deniz")
+    return store
+
+
+@pytest.fixture
+def runner(db):
+    instance = GraphRunner.__new__(GraphRunner)
+    instance.config = Config()
+    instance.db = db
+    instance._embedder = None
+    return instance
+
+
+def add_turns(db, sid, count, tools=0):
+    for i in range(count):
+        db.add_message(sid, "user", f"question {i}")
+        for _ in range(tools):
+            db.add_message(sid, "assistant", "", tool_calls="[]")
+            db.add_message(sid, "tool", "large payload")
+        db.add_message(sid, "assistant", "answer")
+
+
+async def test_hot_path_counts_user_turns(runner, db):
+    sid = db.create_session("u", "api")
+    add_turns(db, sid, 5, tools=5)
+    service = MemoryService(db)
+    service._extract_typed_facts = AsyncMock(return_value=([], []))
+    runner._create_memory_service = lambda: service
+    runner._maybe_extract_facts("u", sid)
+    await asyncio.sleep(0)
+    messages = service._extract_typed_facts.await_args.args[0]
+    assert [m["content"] for m in messages if m["role"] == "user"] == [
+        f"question {i}" for i in range(5)
+    ]
+    assert len(messages) == 10
+
+
+async def test_failed_note_transfer_retries_without_loss(db):
+    db.add_note("u", "retry me")
+    service = MemoryService(db)
+    with db._get_conn() as conn:
+        conn.execute("""CREATE TRIGGER fail BEFORE INSERT ON memory_facts
+                        BEGIN SELECT RAISE(ABORT, 'injected'); END""")
+    assert await service.process_temporal_notes("u") == 0
+    assert db.get_notes_with_ids("u")[0]["content"] == "retry me"
+    with db._get_conn() as conn:
+        conn.execute("DROP TRIGGER fail")
+    assert await service.process_temporal_notes("u") == 1
+    assert await service.process_temporal_notes("u") == 0
+    assert [f["content"] for f in db.get_facts("u")] == ["retry me"]
+
+
+def extraction(city):
+    return (
+        [{"content": f"Deniz lives in {city}", "category": "location"}],
+        [{"source": "Deniz", "relation": "lives_in", "target": city}],
+    )
+
+
+async def test_city_correction_retires_only_its_evidence(db):
+    service = MemoryService(db)
+    service._extract_typed_facts = AsyncMock(
+        side_effect=[extraction("Istanbul"), extraction("Ankara")]
+    )
+    await service.extract_and_save("u", [])
+    old = db.get_facts("u")[0]
+    service.embedder = Mock(embed=Mock(return_value=[1.0] * 3072))
+    db.search_similar_facts = Mock(return_value=[old])
+    service._audn_decide = AsyncMock(
+        return_value={"action": "update", "target_fact_id": old["fact_id"]}
+    )
+    await service.extract_and_save("u", [])
+    current = db.get_facts("u")[0]["fact_id"]
+    assert db.get_fact(old["fact_id"])["superseded_by"] == current
+    assert [(r["target_entity"], r["source_fact"]) for r in db.get_relations("u")] == [
+        ("Ankara", current)
+    ]
+
+
+def test_relation_survives_until_last_support_is_retired(db):
+    for n in ("a", "b"):
+        db.add_fact(n, "u", f"evidence {n}")
+        db.add_relation(n, "u", "Deniz", "uses", "Python", source_fact=n)
+    db.upsert_entity_page("u", "Python", "Uses Python", source_relation_ids=["a"])
+    db.invalidate_fact("b")
+    assert db.get_relations("u")[0]["source_fact"] == "a"
+    db.invalidate_fact("a")
+    assert db.get_relations("u") == []
+    assert db.get_entity_page("u", "Python")["stale"]
+
+
+async def test_failed_replacement_preserves_previous_version_and_note(db):
+    db.add_note("u", "new")
+    db.add_fact("old", "u", "old")
+    db.add_relation("r", "u", "Deniz", "uses", "Python", source_fact="old")
+    service = MemoryService(db, embedder=Mock(embed=Mock(return_value=[1.0])))
+    db.search_similar_facts = Mock(return_value=[db.get_fact("old")])
+    service._audn_decide = AsyncMock(return_value={"action": "update", "target_fact_id": "old"})
+    # sqlite-vec rejects a one-dimensional embedding after the old row is archived.
+    assert await service.process_temporal_notes("u") == 0
+    assert [row["fact_id"] for row in db.get_facts("u")] == ["old"]
+    assert db.get_relations("u")[0]["source_fact"] == "old"
+    assert db.get_notes_with_ids("u")[0]["content"] == "new"
+
+
+@pytest.mark.parametrize("action", ["noop", "delete"])
+async def test_rejected_fact_does_not_create_an_edge(action, db):
+    db.add_fact("f", "u", "original")
+    service = MemoryService(db, embedder=Mock(embed=Mock(return_value=[1.0])))
+    db.search_similar_facts = Mock(return_value=[db.get_fact("f")])
+    service._audn_decide = AsyncMock(return_value={"action": action, "target_fact_id": "f"})
+    service._extract_typed_facts = AsyncMock(return_value=extraction("Ankara"))
+    await service.extract_and_save("u", [])
+    assert db.get_relations("u") == []
+    assert len(db.get_facts("u")) == (action == "noop")
+
+
+async def test_invalid_model_target_cannot_delete_another_users_fact(db):
+    db.get_or_create_user("v", "Visitor")
+    db.add_fact("other", "v", "protected")
+    db.add_fact("f", "u", "own")
+    db.add_note("u", "correction")
+    service = MemoryService(db, embedder=Mock(embed=Mock(return_value=[1.0])))
+    db.search_similar_facts = Mock(return_value=[db.get_fact("f")])
+    service._audn_decide = AsyncMock(return_value={"action": "delete", "target_fact_id": "other"})
+    assert await service.process_temporal_notes("u") == 0
+    assert db.get_fact("other")["valid_until"] is None

@@ -234,10 +234,13 @@ class GraphRunner:
         if not mem_cfg.enabled:
             return
         every_n = mem_cfg.extraction_every_n
+        if every_n <= 0:
+            return
         msgs = self.db.get_session_messages(session_id)
         user_count = sum(1 for m in msgs if m["role"] == "user")
         if user_count > 0 and user_count % every_n == 0:
-            llm_messages = self._prepare_summary_messages(msgs[-every_n * 2:])
+            starts = [i for i, msg in enumerate(msgs) if msg["role"] == "user"]
+            llm_messages = self._prepare_summary_messages(msgs[starts[-every_n]:])
             if llm_messages:
                 asyncio.create_task(self._extract_facts_bg(user_id, llm_messages, session_id))
 

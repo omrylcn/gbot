@@ -44,6 +44,9 @@ Format ve kurallar `memory_schema.md`'de — ona uy. Özet:
 
 ### Relations çıkarma kuralı (kritik)
 
+Her ilişkiye onu destekleyen fact'in sıfırdan başlayan `fact_index` değerini ekle.
+Her ilişki için bir dayanak fact üret. Aynı bilgiyi iki defa yazma.
+
 Relations **kalıcı / yapısal / habitual** ilişkilerden çıkarılır. Tek
 seferlik bir olay (episodic event) relation oluşturmaz.
 

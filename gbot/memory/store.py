@@ -18,6 +18,8 @@ from typing import Any
 
 from loguru import logger
 
+from gbot.memory import writes
+
 
 class MemoryStore:
     """SQLite memory — single source of truth."""
@@ -113,6 +115,10 @@ class MemoryStore:
         if version < 24:
             self._migrate_22j(conn)
             conn.execute("PRAGMA user_version = 24")
+
+        if version < 25:
+            conn.executescript(writes.EVIDENCE_SCHEMA)
+            conn.execute("PRAGMA user_version = 25")
 
     _TASK_TABLES_SQL = """
         CREATE TABLE IF NOT EXISTS background_tasks (
@@ -1665,6 +1671,23 @@ class MemoryStore:
     # MEMORY FACTS (extracted knowledge)
     # ════════════════════════════════════════════════════════════
 
+    def commit_memory(
+        self, user_id: str, changes: list[writes.Change], *, note_id: int | None = None,
+    ) -> bool:
+        """Commit a batch and acknowledge its source together, or roll back both."""
+        with self._get_conn() as conn, conn:
+            conn.execute("BEGIN IMMEDIATE")
+            if note_id is not None:
+                claimed = conn.execute(
+                    "DELETE FROM user_notes WHERE id = ? AND user_id = ? AND note_type = 'note'",
+                    (note_id, user_id),
+                )
+                if not claimed.rowcount:
+                    return False
+            for change in changes:
+                writes.apply(conn, user_id, change)
+            return True
+
     def add_fact(
         self,
         fact_id: str,
@@ -1680,31 +1703,11 @@ class MemoryStore:
         category: str | None = None,
         embedding: list[float] | None = None,
     ) -> None:
-        with self._get_conn() as conn:
-            cursor = conn.execute(
-                """INSERT INTO memory_facts
-                   (fact_id, user_id, content, fact_type, source,
-                    source_session, source_channel, confidence, importance,
-                    keywords, category)
-                   VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
-                (
-                    fact_id, user_id, content, fact_type, source,
-                    source_session, source_channel, confidence, importance,
-                    json.dumps(keywords) if keywords else None,
-                    category,
-                ),
+        with self._get_conn() as conn, conn:
+            writes.insert_fact(
+                conn, fact_id, user_id, content, fact_type, source, source_session,
+                source_channel, confidence, importance, keywords, category, embedding,
             )
-            # Store embedding in vec table (same transaction)
-            if embedding:
-                rowid = cursor.lastrowid
-                conn.execute(
-                    "DELETE FROM vec_memory_facts WHERE rowid = ?", (rowid,)
-                )
-                conn.execute(
-                    "INSERT INTO vec_memory_facts(rowid, embedding) VALUES (?, ?)",
-                    (rowid, json.dumps(embedding)),
-                )
-            conn.commit()
 
     def get_facts(
         self,
@@ -1773,34 +1776,8 @@ class MemoryStore:
     def invalidate_fact(
         self, fact_id: str, superseded_by: str | None = None
     ) -> None:
-        with self._get_conn() as conn:
-            row = conn.execute(
-                "SELECT rowid, user_id FROM memory_facts WHERE fact_id = ?",
-                (fact_id,),
-            ).fetchone()
-            conn.execute(
-                """UPDATE memory_facts
-                   SET valid_until = CURRENT_TIMESTAMP,
-                       state = 'archived',
-                       superseded_by = ?,
-                       updated_at = CURRENT_TIMESTAMP
-                   WHERE fact_id = ?""",
-                (superseded_by, fact_id),
-            )
-            if row:
-                conn.execute(
-                    "DELETE FROM vec_memory_facts WHERE rowid = ?", (row[0],)
-                )
-                # Faz 22D Step 7 — mark dependent entity pages stale
-                # so the compiler refreshes them on the next cycle.
-                pattern = f'%"{fact_id}"%'
-                conn.execute(
-                    """UPDATE memory_entity_pages
-                           SET stale = 1
-                           WHERE user_id = ? AND source_fact_ids LIKE ?""",
-                    (row["user_id"], pattern),
-                )
-            conn.commit()
+        with self._get_conn() as conn, conn:
+            writes.archive(conn, fact_id, superseded_by)
 
     def inhibit_fact(
         self, fact_id: str, hold_days: int = 7
@@ -2161,24 +2138,11 @@ class MemoryStore:
         confidence/source_fact/canonical fields rather than inserting a
         duplicate. Invalidated rows do not block re-insert.
         """
-        with self._get_conn() as conn:
-            conn.execute(
-                """INSERT INTO memory_relations
-                       (relation_id, user_id, source_entity, relation,
-                        target_entity, canonical_source, canonical_target,
-                        confidence, source_fact)
-                   VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
-                   ON CONFLICT(user_id, source_entity, relation, target_entity)
-                       WHERE valid_until IS NULL
-                       DO UPDATE SET
-                           confidence = excluded.confidence,
-                           source_fact = excluded.source_fact,
-                           canonical_source = excluded.canonical_source,
-                           canonical_target = excluded.canonical_target""",
-                (relation_id, user_id, source_entity, relation, target_entity,
-                 canonical_source, canonical_target, confidence, source_fact),
+        with self._get_conn() as conn, conn:
+            writes.insert_relation(
+                conn, relation_id, user_id, source_entity, relation, target_entity,
+                confidence, source_fact, canonical_source, canonical_target,
             )
-            conn.commit()
 
     def get_relations(
         self,

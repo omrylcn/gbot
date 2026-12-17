@@ -3,7 +3,7 @@
 Single service that handles the full memory lifecycle:
 1. Summarize conversation (hybrid: narrative + structured bullets)
 2. Extract typed facts (semantic, episodic, preference, procedural)
-3. AUDN update: embed → search similar → LLM decides ADD/UPDATE/NOOP
+3. AUDN update: embed → search similar → LLM decides ADD/UPDATE/DELETE/NOOP
 4. Temporal user_notes: process → transfer to memory_facts → delete
 5. Log processing stats
 
@@ -24,6 +24,7 @@ from gbot.core.config.schema import MemoryConfig
 from gbot.core.providers import llm as llm_provider
 from gbot.memory.embedder import MemoryEmbedder
 from gbot.memory.store import MemoryStore
+from gbot.memory.writes import Change
 
 
 class MemoryService:
@@ -133,111 +134,18 @@ class MemoryService:
 
         raw_facts, raw_relations = await self._extract_typed_facts(messages)
 
-        # Save relations — with canonical entity resolution (Faz 22D).
-        # The partial UNIQUE index on (user, source, relation, target)
-        # collapses re-asserts; the ON CONFLICT path in add_relation
-        # updates confidence/source_fact instead of inserting duplicates.
-        for rel in raw_relations:
-            src = rel.get("source", "")
-            tgt = rel.get("target", "")
-            cs = self.resolver.canonicalize(user_id, src) if self.resolver else None
-            ct = self.resolver.canonicalize(user_id, tgt) if self.resolver else None
-            try:
-                self.db.add_relation(
-                    relation_id=str(uuid.uuid4())[:8],
-                    user_id=user_id,
-                    source_entity=src,
-                    relation=rel.get("relation", ""),
-                    target_entity=tgt,
-                    canonical_source=cs,
-                    canonical_target=ct,
-                )
-            except Exception as e:
-                logger.debug(f"add_relation skipped: {e}")
-
-        if not raw_facts:
-            return {"facts_extracted": 0, "facts_added": 0, "facts_updated": 0}
-
-        added = 0
-        updated = 0
-        deleted = 0
-
-        for fact in raw_facts:
-            content = fact.get("content", "").strip()
-            if not content:
-                continue
-
-            fact_type = fact.get("type", "semantic")
-            # Faz 22G adds 'style' — kullanıcının iletişim tonu / dil tercihi.
-            if fact_type not in (
-                "semantic", "episodic", "preference", "procedural", "style",
-            ):
-                fact_type = "semantic"
-
-            # Embed the new fact
-            embedding = None
-            if self.embedder:
-                embedding = self.embedder.embed(content)
-
-            # Search similar existing facts
-            similar = []
-            if self.embedder and embedding:
-                similar = self.db.search_similar_facts(user_id, embedding, top_k=5)
-
-            # AUDN decision
-            if similar:
-                decision = await self._audn_decide(fact, similar)
-
-                if decision["action"] == "noop":
-                    continue
-                elif decision["action"] == "update":
-                    target_id = decision.get("target_fact_id")
-                    if target_id:
-                        new_fact_id = str(uuid.uuid4())[:8]
-                        self.db.invalidate_fact(target_id, superseded_by=new_fact_id)
-                        self.db.add_fact(
-                            fact_id=new_fact_id,
-                            user_id=user_id,
-                            content=content,
-                            fact_type=fact_type,
-                            source="extraction",
-                            source_session=session_id,
-                            source_channel=channel,
-                            confidence=float(fact.get("confidence", 0.8)),
-                            importance=float(fact.get("importance", 0.5)),
-                            keywords=fact.get("keywords"),
-                            category=fact.get("category"),
-                            embedding=embedding,
-                        )
-                        updated += 1
-                        logger.debug(f"AUDN UPDATE: '{target_id}' → '{new_fact_id}'")
-                    continue
-                elif decision["action"] == "delete":
-                    target_id = decision.get("target_fact_id")
-                    if target_id:
-                        self.db.invalidate_fact(target_id)
-                        deleted += 1
-                        logger.debug(f"AUDN DELETE: '{target_id}'")
-                    continue
-                # action == "add" → fall through
-
-            # ADD new fact
-            fact_id = str(uuid.uuid4())[:8]
-            self.db.add_fact(
-                fact_id=fact_id,
-                user_id=user_id,
-                content=content,
-                fact_type=fact_type,
-                source="extraction",
-                source_session=session_id,
-                source_channel=channel,
-                confidence=float(fact.get("confidence", 0.8)),
-                importance=float(fact.get("importance", 0.5)),
-                keywords=fact.get("keywords"),
-                category=fact.get("category"),
-                embedding=embedding,
+        edges = self._group_relations(user_id, raw_facts, raw_relations)
+        changes = [
+            await self._prepare_change(
+                user_id, fact, tuple(edges.get(index, ())),
+                source_session=session_id, source_channel=channel,
             )
-            added += 1
+            for index, fact in enumerate(raw_facts)
+        ]
+        self.db.commit_memory(user_id, changes)
+        added = sum(c.action == "add" for c in changes)
+        updated = sum(c.action == "update" for c in changes)
+        deleted = sum(c.action == "delete" for c in changes)
 
         duration_ms = int((time.monotonic() - start) * 1000)
 
@@ -277,6 +185,60 @@ class MemoryService:
                     logger.debug(f"entity_compiler enqueue failed: {e}")
 
         return stats
+
+    def _group_relations(self, user_id, facts, relations):
+        """Map model-local indices to facts before assigning persistent IDs."""
+        grouped = {}
+        for rel in relations:
+            index = rel.get("fact_index")
+            if index is None and len(facts) == 1:
+                index = 0
+            if type(index) is not int or not 0 <= index < len(facts):
+                logger.warning("Skipping relation without unambiguous evidence")
+                continue
+            src, tgt = rel["source"], rel["target"]
+            grouped.setdefault(index, []).append({
+                "source_entity": src,
+                "target_entity": tgt,
+                "relation": rel["relation"],
+                "canonical_source": self.resolver.canonicalize(user_id, src) if self.resolver else src,
+                "canonical_target": self.resolver.canonicalize(user_id, tgt) if self.resolver else tgt,
+            })
+        return grouped
+
+    async def _prepare_change(
+        self, user_id: str, fact: dict, relations: tuple = (), **origin: Any,
+    ) -> Change:
+        """Resolve the decision outside the transaction. Never trust model-supplied IDs."""
+        content = fact["content"].strip()
+        embedding = self.embedder.embed(content) if self.embedder else None
+        candidates = self.db.search_similar_facts(user_id, embedding, top_k=5) if embedding else []
+        action, target = "add", None
+        if candidates:
+            decision = await self._audn_decide(fact, candidates)
+            action = decision["action"]
+            if action == "noop":
+                return Change("noop", None)
+            if action in ("update", "delete"):
+                target = decision.get("target_fact_id")
+                if not target or target not in {item["fact_id"] for item in candidates}:
+                    raise ValueError("AUDN target is outside the candidate set")
+                if action == "delete":
+                    return Change(action, target)
+            elif action != "add":
+                raise ValueError("Unknown AUDN action")
+
+        kind = fact.get("type", "semantic")
+        if kind not in ("semantic", "episodic", "preference", "procedural", "style"):
+            kind = "semantic"
+        record = dict(
+            fact_id=uuid.uuid4().hex[:8], content=content, fact_type=kind,
+            confidence=float(fact.get("confidence", 0.8)),
+            importance=float(fact.get("importance", 0.5)),
+            keywords=fact.get("keywords"), category=fact.get("category"),
+            embedding=embedding, **origin,
+        )
+        return Change(action, target, record, relations)
 
     def _collect_touched_entities(
         self,
@@ -341,7 +303,7 @@ class MemoryService:
     async def _audn_decide(
         self, new_fact: dict, similar_facts: list[dict]
     ) -> dict[str, Any]:
-        """Ask LLM: ADD, UPDATE, or NOOP for a new fact vs existing similar facts."""
+        """Ask LLM: ADD, UPDATE, DELETE, or NOOP for a new fact vs existing similar facts."""
         existing_str = "\n".join(
             f"- [{f['fact_id']}] {f['content']}" for f in similar_facts
         )
@@ -350,7 +312,7 @@ class MemoryService:
         prompt = (
             f"EXISTING facts:\n{existing_str}\n\n"
             f"NEW fact: {new_str}\n\n"
-            "Compare and decide: ADD, UPDATE, or NOOP?"
+            "Compare and decide: ADD, UPDATE, DELETE, or NOOP?"
         )
 
         messages = [
@@ -358,99 +320,27 @@ class MemoryService:
             {"role": "user", "content": prompt},
         ]
 
-        try:
-            response = await llm_provider.achat(
-                messages,
-                model=self._update_model,
-                temperature=0.1,
-                max_tokens=200,
-                response_format={"type": "json_object"},
-            )
-            raw = response.content or '{"action": "add"}'
-            decision = json.loads(raw)
-            action = decision.get("action", "add").lower()
-            if action not in ("add", "update", "delete", "noop"):
-                action = "add"
-            return {
-                "action": action,
-                "target_fact_id": decision.get("target_fact_id"),
-                "reason": decision.get("reason", ""),
-            }
-        except Exception as e:
-            logger.warning(f"AUDN decision failed: {e} — defaulting to ADD")
-            return {"action": "add", "target_fact_id": None, "reason": "error"}
-
-    # ── Temporal user_notes processing ────────────────────────
+        response = await llm_provider.achat(
+            messages, model=self._update_model, temperature=0.1, max_tokens=200,
+            response_format={"type": "json_object"},
+        )
+        decision = json.loads(response.content)
+        decision["action"] = decision["action"].lower()
+        return decision
 
     async def process_temporal_notes(self, user_id: str) -> int:
-        """Transfer user_notes to memory_facts, then delete all processed notes.
-
-        Every note is deleted after processing — success or fail.
-        Notes are temporal buffers, not permanent storage.
-        """
-        notes = self.db.get_notes_with_ids(user_id, limit=50)
-        if not notes:
-            return 0
-
+        """Acknowledge a note only when its decision has committed."""
         processed = 0
-        for note in notes:
-            content = note["content"].strip()
-            if not content:
-                self.db.delete_note(note["id"])
-                continue
-
+        for note in self.db.get_notes_with_ids(user_id, limit=50):
             try:
-                embedding = None
-                if self.embedder:
-                    embedding = self.embedder.embed(content)
-
-                similar = []
-                if self.embedder and embedding:
-                    similar = self.db.search_similar_facts(user_id, embedding, top_k=3)
-
-                if similar:
-                    decision = await self._audn_decide(
-                        {"content": content}, similar
-                    )
-                    if decision["action"] == "update":
-                        target_id = decision.get("target_fact_id")
-                        if target_id:
-                            new_id = str(uuid.uuid4())[:8]
-                            self.db.invalidate_fact(target_id, superseded_by=new_id)
-                            self.db.add_fact(
-                                fact_id=new_id, user_id=user_id, content=content,
-                                fact_type="semantic", source="note_transfer",
-                                embedding=embedding,
-                            )
-                    elif decision["action"] == "delete":
-                        target_id = decision.get("target_fact_id")
-                        if target_id:
-                            self.db.invalidate_fact(target_id)
-                    elif decision["action"] == "add":
-                        fact_id = str(uuid.uuid4())[:8]
-                        self.db.add_fact(
-                            fact_id=fact_id, user_id=user_id, content=content,
-                            fact_type="semantic", source="note_transfer",
-                            embedding=embedding,
-                        )
-                    # noop → just delete note
-                else:
-                    # No similar facts → ADD
-                    fact_id = str(uuid.uuid4())[:8]
-                    self.db.add_fact(
-                        fact_id=fact_id, user_id=user_id, content=content,
-                        fact_type="semantic", source="note_transfer",
-                        embedding=embedding,
-                    )
-            except Exception as e:
-                logger.warning(f"Temporal note processing failed: {e}")
-
-            # Always delete — note is temporal, don't let it accumulate
-            self.db.delete_note(note["id"])
-            processed += 1
-
-        if processed:
-            logger.info(f"Temporal notes processed for {user_id}: {processed}")
+                changes = []
+                if content := note["content"].strip():
+                    changes.append(await self._prepare_change(
+                        user_id, {"content": content, "confidence": 1.0}, source="note_transfer",
+                    ))
+                processed += self.db.commit_memory(user_id, changes, note_id=note["id"])
+            except Exception as exc:
+                logger.warning("Keeping note {} for retry: {}", note["id"], exc)
         return processed
 
     # ── LLM extraction ────────────────────────────────────────
