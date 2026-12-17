@@ -19,6 +19,7 @@ class AgentState(MessagesState):
     allowed_tools: set[str] | None = None
     context_layers: set[str] | None = None
     system_prompt: str = ""
+    memory_revision: int | None = None
     token_count: int = 0
     iteration: int = 0
     skip_context: bool = False

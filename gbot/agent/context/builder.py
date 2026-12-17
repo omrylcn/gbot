@@ -12,6 +12,7 @@ from gbot.agent.context.models import LayerResult
 from gbot.agent.profiles import get_agent_md, get_agent_skills
 from gbot.agent.skills.loader import SkillLoader
 from gbot.core.config.schema import Config
+from gbot.memory import retrieval
 from gbot.memory.store import MemoryStore
 
 
@@ -193,48 +194,34 @@ class ContextBuilder:
             # Explicit: notes, preferences, favorites
             user_ctx = self.db.get_user_context(user_id)
 
-            # Learned: memory_facts (2-stage retrieval: search → re-rank)
             learned = ""
+            facts = []
+            query_emb = None
             try:
-                if self.embedder and last_message:
-                    query_emb = self.embedder.embed(last_message)
-                    retrieval_cfg = self.config.memory.retrieval
-                    # Stage 1: broad candidates (similarity + distance gate).
-                    # The gate is applied inside the SQL CTE so the rerank
-                    # pool never sees distant-but-resurrectable noise.
-                    pool_size = retrieval_cfg.top_k_candidates
-                    if (
-                        retrieval_cfg.llm_rerank.enabled
-                        and retrieval_cfg.llm_rerank.candidates_pool > pool_size
-                    ):
-                        pool_size = retrieval_cfg.llm_rerank.candidates_pool
-                    candidates = self.db.search_similar_facts(
-                        user_id,
-                        query_emb,
-                        top_k=pool_size,
-                        max_distance=retrieval_cfg.max_distance,
+                if self.config.memory.enabled and last_message:
+                    if self.embedder:
+                        query_emb = self.embedder.embed(last_message)
+                    cfg = self.config.memory.retrieval
+                    rerank = cfg.llm_rerank
+                    pool = max(cfg.top_k_candidates, rerank.candidates_pool if rerank.enabled else 0)
+                    candidates = retrieval.candidates(
+                        self.db, user_id, last_message, query_emb, pool, cfg.max_distance,
                     )
-                    # Stage 2: re-rank.
-                    if retrieval_cfg.llm_rerank.enabled and candidates:
+                    if rerank.enabled and candidates:
                         facts = self._llm_rerank(
-                            candidates,
-                            query=last_message,
-                            top_k=retrieval_cfg.top_k_final,
-                            llm_cfg=retrieval_cfg.llm_rerank,
-                            fallback_top_k=retrieval_cfg.top_k_final,
+                            candidates, query=last_message, top_k=cfg.top_k_final,
+                            llm_cfg=rerank, fallback_top_k=cfg.top_k_final,
                         )
                     else:
-                        facts = self._rerank_facts(
-                            candidates, top_k=retrieval_cfg.top_k_final
-                        )
-                else:
+                        facts = self._rerank_facts(candidates, top_k=cfg.top_k_final)
+                elif self.config.memory.enabled:
                     facts = self.db.get_facts(user_id, valid_only=True, limit=15)
                 if facts:
                     # Faz 22H — every fact carries its age so the LLM can
                     # judge whether a 12-day-old intent ("X yapacağım")
                     # is still in play.
                     lines = "\n".join(
-                        f"- ({self._relative_age(f.get('created_at'))}) "
+                        f"- [{f['fact_id']}] ({self._relative_age(f.get('created_at'))}) "
                         f"{f['content']}"
                         for f in facts
                     )
@@ -242,8 +229,8 @@ class ContextBuilder:
                     # Access tracking — batch update
                     fact_ids = [f["fact_id"] for f in facts]
                     self.db.batch_increment_access(fact_ids)
-            except Exception:
-                pass  # memory_facts/vec table may not exist in tests
+            except Exception as exc:
+                logger.warning("Memory retrieval unavailable: {}", exc)
 
             # Faz 22D — Backlinks: detect canonical entities mentioned in
             # retrieved facts, inject their relations as a RELATIONSHIPS block.
@@ -251,8 +238,9 @@ class ContextBuilder:
             entity_pages_block = ""
             entities_in_play: list[str] = []
             try:
-                if self.config.memory.relations.enabled and facts:
-                    entities_in_play = self._detect_canonical_entities(user_id, facts)
+                if self.config.memory.enabled and self.config.memory.relations.enabled:
+                    mentions = [{"content": last_message or ""}, *facts]
+                    entities_in_play = self._detect_canonical_entities(user_id, mentions)
                     relationships = self._render_relationships_block(
                         user_id, entities_in_play
                     )
@@ -265,13 +253,13 @@ class ContextBuilder:
             # + recency). Pinned pages don't require entities_in_play,
             # so we always invoke the renderer when pages are enabled.
             try:
-                if self.config.memory.entity_pages.enabled:
+                if self.config.memory.enabled and self.config.memory.entity_pages.enabled:
                     entity_pages_block = self._render_entity_pages_block(
                         user_id,
                         entities_in_play,
                         query=last_message or "",
-                        query_embedding=locals().get("query_emb"),
-                        retrieved_facts=facts if "facts" in locals() else [],
+                        query_embedding=query_emb,
+                        retrieved_facts=facts,
                     )
             except Exception:  # pragma: no cover — defensive
                 pass
@@ -281,7 +269,7 @@ class ContextBuilder:
             # enabled, no scoring needed.
             wiki_index_block = ""
             try:
-                if self.config.memory.entity_pages.enabled:
+                if self.config.memory.enabled and self.config.memory.entity_pages.enabled:
                     wiki_index_block = self._render_wiki_index_block(user_id)
             except Exception:  # pragma: no cover — defensive
                 pass
@@ -295,7 +283,7 @@ class ContextBuilder:
                 style_facts = self.db.get_facts(
                     user_id, fact_type="style", valid_only=True, limit=8
                 )
-                if style_facts:
+                if self.config.memory.enabled and style_facts:
                     style_lines = "\n".join(
                         f"- {f['content']}" for f in style_facts
                     )
@@ -582,10 +570,12 @@ class ContextBuilder:
             access = min(1.0, (f.get("access_count", 0) or 0) / 10)
             confidence = f.get("confidence", 1.0) or 1.0
             strength = recency * (0.3 + 0.7 * access) * confidence
-            similarity = max(0.0, 1.0 - (f.get("distance", 1.0) or 1.0))
+            similarity = f.get("retrieval_score")
+            if similarity is None:
+                similarity = max(0.0, 1.0 - f.get("distance", 1.0))
             f["final_score"] = similarity * strength
 
-        candidates.sort(key=lambda f: f["final_score"], reverse=True)
+        candidates.sort(key=lambda f: (f.get("exact_id", False), f["final_score"]), reverse=True)
         return candidates[:top_k]
 
     def _llm_rerank(
@@ -763,6 +753,9 @@ class ContextBuilder:
                 if key in seen:
                     continue
                 seen.add(key)
+                if r.get("source_type") and r.get("target_type"):
+                    src = f"{src} ({r['source_type']})"
+                    tgt = f"{tgt} ({r['target_type']})"
                 ent_lines.append(f"  - {src} → {rel} → {tgt}")
                 if len(ent_lines) >= max_per_entity:
                     break
@@ -791,9 +784,7 @@ class ContextBuilder:
              (direct mention + semantic + fact-backlink + 1-hop graph
              + recency). Pick the top ``dynamic_top_k`` by score above
              a soft threshold.
-          3. Render pinned first, then dynamic; stale pages still
-             surface with a marker so the agent has *something* while
-             the compiler catches up.
+          3. Only inject fresh pages. Current facts survive a rebuild.
         """
         page_cfg = self.config.memory.entity_pages
         pinned = list(getattr(page_cfg, "pinned", []) or [])
@@ -806,9 +797,8 @@ class ContextBuilder:
         pinned_present: set[str] = set()
         for ent in pinned:
             page = self.db.get_entity_page(user_id, ent)
-            if page:
-                stale = " *(stale — recompile pending)*" if page.get("stale") else ""
-                rendered.append(f"## {ent}{stale}\n{page['content_md']}")
+            if page and not page.get("stale"):
+                rendered.append(f"## {ent}\n{page['content_md']}")
                 pinned_present.add(ent)
 
         # ── Dynamic (scored) ──
@@ -823,10 +813,9 @@ class ContextBuilder:
             )
             for canonical, _score in ranked[:dynamic_top_k]:
                 page = self.db.get_entity_page(user_id, canonical)
-                if not page:
+                if not page or page.get("stale"):
                     continue
-                stale = " *(stale — recompile pending)*" if page.get("stale") else ""
-                rendered.append(f"## {canonical}{stale}\n{page['content_md']}")
+                rendered.append(f"## {canonical}\n{page['content_md']}")
 
         if not rendered:
             return ""
@@ -873,7 +862,7 @@ class ContextBuilder:
         q_lower = (query or "").lower()
         now = datetime.now()
 
-        pages = self.db.list_entity_pages(user_id, only_fresh=False, limit=500)
+        pages = self.db.list_entity_pages(user_id, only_fresh=True, limit=500)
         out: list[tuple[str, float]] = []
         for p in pages:
             ent = p.get("entity_canonical") or ""
@@ -965,7 +954,7 @@ class ContextBuilder:
         page_cfg = self.config.memory.entity_pages
         if not getattr(page_cfg, "wiki_index_enabled", False):
             return ""
-        pages = self.db.list_entity_pages(user_id, only_fresh=False, limit=200)
+        pages = self.db.list_entity_pages(user_id, only_fresh=True, limit=200)
         if not pages:
             return ""
 

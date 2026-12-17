@@ -18,7 +18,7 @@ from typing import Any
 
 from loguru import logger
 
-from gbot.memory import writes
+from gbot.memory import retrieval, writes
 
 
 class MemoryStore:
@@ -130,6 +130,14 @@ class MemoryStore:
                     if field not in existing:
                         conn.execute(f"ALTER TABLE {table} ADD COLUMN {field} TEXT")
             conn.execute("PRAGMA user_version = 26")
+
+        if version < 27:
+            conn.executescript(retrieval.INDEX_SQL)
+            conn.execute("PRAGMA user_version = 27")
+
+        if version < 28:
+            retrieval.install_revisions(conn)
+            conn.execute("PRAGMA user_version = 28")
 
     _TASK_TABLES_SQL = """
         CREATE TABLE IF NOT EXISTS background_tasks (
@@ -1734,6 +1742,13 @@ class MemoryStore:
     # MEMORY FACTS (extracted knowledge)
     # ════════════════════════════════════════════════════════════
 
+    def memory_revision(self, user_id: str) -> int:
+        with self._get_conn() as conn:
+            row = conn.execute(
+                "SELECT revision FROM memory_revisions WHERE user_id = ?", (user_id,),
+            ).fetchone()
+            return row[0] if row else 0
+
     def commit_memory(
         self, user_id: str, changes: list[writes.Change], *, note_id: int | None = None,
         session_id: str | None = None, turn_ids: list[int] | None = None,
@@ -1805,6 +1820,8 @@ class MemoryStore:
             params.append(fact_type)
         if valid_only:
             conditions.append("valid_until IS NULL")
+            if state is None:
+                conditions.append("state IN ('active', 'weak')")
         if state:
             conditions.append("state = ?")
             params.append(state)
@@ -2032,6 +2049,20 @@ class MemoryStore:
             "by_type": per_type,
         }
 
+    def match_facts(self, user_id: str, terms: list[str], limit: int) -> list[dict]:
+        """Match quoted words in active facts. Never pass raw FTS syntax through."""
+        query = " OR ".join('"' + term.replace('"', '""') + '"' for term in terms)
+        with self._get_conn() as conn:
+            rows = conn.execute(
+                """SELECT f.* FROM memory_terms JOIN memory_facts f
+                       ON memory_terms.rowid = f.rowid
+                   WHERE memory_terms MATCH ? AND f.user_id = ?
+                     AND f.valid_until IS NULL AND f.state IN ('active', 'weak')
+                   ORDER BY rank, f.rowid DESC LIMIT ?""",
+                (query, user_id, limit),
+            )
+            return [dict(row) for row in rows]
+
     def search_similar_facts(
         self,
         user_id: str,
@@ -2058,7 +2089,7 @@ class MemoryStore:
             ).fetchone()[0]
             if count == 0:
                 return []
-            params: list[Any] = [json.dumps(query_embedding), top_k * 3, user_id]
+            params: list[Any] = [json.dumps(query_embedding), top_k, user_id, user_id]
             distance_filter = ""
             if max_distance is not None:
                 distance_filter = "AND knn.distance <= ?"
@@ -2071,6 +2102,9 @@ class MemoryStore:
                         SELECT rowid, distance
                         FROM vec_memory_facts
                         WHERE embedding MATCH ? AND k = ?
+                          AND rowid IN (SELECT rowid FROM memory_facts
+                              WHERE user_id = ? AND valid_until IS NULL
+                                AND state IN ('active', 'weak'))
                     )
                     SELECT f.*, knn.distance
                     FROM knn
@@ -2150,7 +2184,7 @@ class MemoryStore:
                 return []
             if count == 0:
                 return []
-            params: list[Any] = [json.dumps(query_embedding), top_k * 3, user_id]
+            params: list[Any] = [json.dumps(query_embedding), top_k, user_id, user_id]
             distance_filter = ""
             if max_distance is not None:
                 distance_filter = "AND knn.distance <= ?"
@@ -2235,34 +2269,29 @@ class MemoryStore:
             Match against ``canonical_source`` or ``canonical_target``.
             Use this when you've already resolved the entity.
         """
+        condition = ""
+        params = [user_id]
+        if canonical or entity:
+            cols = ("canonical_source", "canonical_target") if canonical else (
+                "source_entity", "target_entity",
+            )
+            condition = f"AND (r.{cols[0]} = ? OR r.{cols[1]} = ?)"
+            params.extend([canonical or entity] * 2)
         with self._get_conn() as conn:
-            if canonical:
-                rows = conn.execute(
-                    """SELECT * FROM memory_relations
-                       WHERE user_id = ? AND valid_until IS NULL
-                         AND (canonical_source = ? OR canonical_target = ?)
-                       ORDER BY created_at DESC
-                       LIMIT ?""",
-                    (user_id, canonical, canonical, limit),
-                ).fetchall()
-            elif entity:
-                rows = conn.execute(
-                    """SELECT * FROM memory_relations
-                       WHERE user_id = ? AND valid_until IS NULL
-                         AND (source_entity = ? OR target_entity = ?)
-                       ORDER BY created_at DESC
-                       LIMIT ?""",
-                    (user_id, entity, entity, limit),
-                ).fetchall()
-            else:
-                rows = conn.execute(
-                    """SELECT * FROM memory_relations
-                       WHERE user_id = ? AND valid_until IS NULL
-                       ORDER BY created_at DESC
-                       LIMIT ?""",
-                    (user_id, limit),
-                ).fetchall()
-        return [dict(r) for r in rows]
+            rows = conn.execute(
+                f"""SELECT r.* FROM memory_relations r
+                    WHERE r.user_id = ? AND r.valid_until IS NULL {condition}
+                      AND (r.source_fact IS NULL OR EXISTS (
+                        SELECT 1 FROM memory_evidence e JOIN memory_facts f USING(fact_id)
+                        WHERE e.relation_id = r.relation_id AND f.user_id = r.user_id
+                          AND f.valid_until IS NULL AND f.state IN ('active', 'weak')
+                      ) OR NOT EXISTS (
+                        SELECT 1 FROM memory_evidence e WHERE e.relation_id = r.relation_id
+                      ))
+                    ORDER BY r.rowid DESC LIMIT ?""",
+                (*params, limit),
+            )
+            return [dict(row) for row in rows]
 
     def invalidate_relation(self, relation_id: str) -> None:
         with self._get_conn() as conn:

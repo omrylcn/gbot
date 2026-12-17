@@ -6,6 +6,7 @@ from collections import defaultdict
 
 from langchain_core.tools import tool
 
+from gbot.memory import retrieval
 from gbot.memory.store import MemoryStore
 
 
@@ -82,15 +83,13 @@ def make_memory_tools(db: MemoryStore, embedder=None) -> list:
 
     @tool
     def search_memory(user_id: str, query: str) -> str:
-        """Search user's memory facts by semantic similarity."""
-        if not embedder:
-            return "Memory search not available (no embedder configured)."
-        emb = embedder.embed(query)
-        results = db.search_similar_facts(user_id, emb, top_k=10)
+        """Find user facts by identifier, terms, or semantic similarity."""
+        emb = embedder.embed(query) if embedder else None
+        results = retrieval.candidates(db, user_id, query, emb, 10, 0.45)
         if not results:
             return "No matching memory facts found."
         lines = "\n".join(
-            f"- [{r['fact_type']}] {r['content']} (confidence={r['confidence']})"
+            f"- [{r['fact_id']}] [{r['fact_type']}] {r['content']} (confidence={r['confidence']})"
             for r in results
         )
         return f"Found {len(results)} facts:\n{lines}"

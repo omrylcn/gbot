@@ -290,7 +290,7 @@ async def lifespan(app: FastAPI):
 
     runner.registry = registry
     runner.tools = registry.get_all_tools()
-    runner._graph = create_graph(config, db, runner.tools)
+    runner._graph = create_graph(config, db, runner.tools, embedder=mem_embedder)
 
     # Context service for inspection and management
     from gbot.agent.context import ContextService

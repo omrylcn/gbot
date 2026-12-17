@@ -31,11 +31,14 @@ def make_nodes(config: Config, db: MemoryStore, tools: list | None = None, embed
         (no user context, memory, skills, etc.). Used by background tasks.
         Context layers can be restricted via RBAC (state["context_layers"]).
         """
+        revision = None
         if state.get("skip_context"):
             prompt = ctx_builder._get_identity()
             logger.debug(f"Lightweight context (identity only) for user {state['user_id']}")
         else:
             layers = state.get("context_layers")
+            if config.memory.enabled and (layers is None or "user_context" in layers):
+                revision = db.memory_revision(state["user_id"])
             # Get last user message for semantic retrieval
             last_msg = None
             from langchain_core.messages import HumanMessage
@@ -50,13 +53,17 @@ def make_nodes(config: Config, db: MemoryStore, tools: list | None = None, embed
                 f"Context built for user {state['user_id']} "
                 f"(role={state.get('role', '?')}, layers={len(layers) if layers else 'all'})"
             )
-        return {"system_prompt": prompt}
+        return {"system_prompt": prompt, "memory_revision": revision}
 
     async def reason(state: AgentState) -> dict[str, Any]:
         """Call LLM with messages + tools (filtered by role)."""
         # Build the system message — Faz 22E adds prompt-caching support
         # for Anthropic/Gemini via OpenRouter's content-block forwarding.
-        system_msg = _build_system_message(state["system_prompt"], config)
+        refresh = {}
+        revision = state.get("memory_revision")
+        if state["iteration"] and revision is not None and db.memory_revision(state["user_id"]) != revision:
+            refresh = await load_context(state)
+        system_msg = _build_system_message(refresh.get("system_prompt", state["system_prompt"]), config)
 
         messages: list[dict[str, Any]] = [system_msg]
         # Faz 22H — inline temporal tags + gap markers so the LLM sees
@@ -95,6 +102,7 @@ def make_nodes(config: Config, db: MemoryStore, tools: list | None = None, embed
         _log_cache_telemetry(ai_message)
 
         return {
+            **refresh,
             "messages": [ai_message],
             "iteration": state["iteration"] + 1,
         }
@@ -128,6 +136,8 @@ def make_nodes(config: Config, db: MemoryStore, tools: list | None = None, embed
                     args.pop("raw", None)
                     # Inject state context into tools that accept these params
                     tool_fields = set(tool.args_schema.model_fields) if tool.args_schema else set()
+                    if "user_id" in tool_fields:
+                        args["user_id"] = state["user_id"]
                     if "channel" in tool_fields and not args.get("channel"):
                         args["channel"] = state["channel"]
                         logger.debug(
@@ -135,7 +145,7 @@ def make_nodes(config: Config, db: MemoryStore, tools: list | None = None, embed
                             f"→ {state['channel']!r}"
                         )
                     # Pre-validate: detect empty args for tools with required params
-                    auto_keys = {"channel"}
+                    auto_keys = {"channel", "user_id"}
                     user_args = {k: v for k, v in args.items() if k not in auto_keys}
                     required = set()
                     if tool.args_schema:

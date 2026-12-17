@@ -137,15 +137,6 @@ def archive(conn: sqlite3.Connection, fact_id: str, superseded_by: str | None = 
     )
     if row:
         conn.execute("DELETE FROM vec_memory_facts WHERE rowid = ?", (row[0],))
-        # Faz 22D Step 7 — mark dependent entity pages stale
-        # so the compiler refreshes them on the next cycle.
-        pattern = f'%"{fact_id}"%'
-        conn.execute(
-            """UPDATE memory_entity_pages
-                   SET stale = 1
-                   WHERE user_id = ? AND source_fact_ids LIKE ?""",
-            (row["user_id"], pattern),
-        )
 
 
 def insert_relation(

@@ -292,6 +292,12 @@ class EntityPageCompiler:
             getattr(page_cfg, "incremental_enabled", True)
             and existing
             and existing.get("sections")
+            and set(json.loads(existing.get("source_fact_ids") or "[]")).issubset(
+                f["fact_id"] for f in facts
+            )
+            and set(json.loads(existing.get("source_relation_ids") or "[]")).issubset(
+                r["relation_id"] for r in relations
+            )
             and 0 < len(delta_fact_ids) <= getattr(page_cfg, "incremental_max_delta", 5)
         )
 
