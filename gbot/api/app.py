@@ -335,6 +335,7 @@ async def lifespan(app: FastAPI):
     app.state.config = config
     app.state.db = db
     app.state.runner = runner
+    runner.resume_memory()
     app.state.cron = cron_scheduler
     app.state.heartbeat = heartbeat
     app.state.worker = worker

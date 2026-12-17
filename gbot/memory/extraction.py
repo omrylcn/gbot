@@ -128,6 +128,7 @@ class MemoryService:
         session_id: str | None = None,
         channel: str | None = None,
         trigger: str = "session_close",
+        turn_ids: list[int] | None = None,
     ) -> dict[str, Any]:
         """Extract typed facts, embed, AUDN update, save to DB."""
         start = time.monotonic()
@@ -142,7 +143,10 @@ class MemoryService:
             )
             for index, fact in enumerate(raw_facts)
         ]
-        self.db.commit_memory(user_id, changes)
+        if not self.db.commit_memory(
+            user_id, changes, session_id=session_id, turn_ids=turn_ids,
+        ):
+            return {"superseded": True}
         added = sum(c.action == "add" for c in changes)
         updated = sum(c.action == "update" for c in changes)
         deleted = sum(c.action == "delete" for c in changes)
@@ -353,8 +357,7 @@ class MemoryService:
         Returns (facts, relations) tuple.
         """
         if not self._system_prompt:
-            logger.warning("No memory agent prompt (agents.yaml memory profile)")
-            return [], []
+            raise ValueError("Memory agent prompt unavailable")
 
         extraction_messages = [
             {"role": "system", "content": self._system_prompt},
@@ -362,26 +365,16 @@ class MemoryService:
             {"role": "user", "content": "Extract typed facts from this conversation as JSON."},
         ]
 
-        try:
-            response = await llm_provider.achat(
-                extraction_messages,
-                model=self.model,
-                temperature=0.1,
-                max_tokens=1000,
-                response_format={"type": "json_object"},
-            )
-            raw = response.content or '{"facts": []}'
-            data = json.loads(raw)
-            if isinstance(data, list):
-                data = data[0] if data else {}
-            if not isinstance(data, dict):
-                return [], []
-            facts = data.get("facts", [])
-            relations = data.get("relations", [])
-            valid_facts = [f for f in facts if isinstance(f, dict) and f.get("content")]
-            valid_rels = [r for r in relations if isinstance(r, dict)
-                         and r.get("source") and r.get("relation") and r.get("target")]
-            return valid_facts, valid_rels
-        except (json.JSONDecodeError, Exception) as e:
-            logger.warning(f"Typed fact extraction failed: {e}")
-            return [], []
+        response = await llm_provider.achat(
+            extraction_messages, model=self.model, temperature=0.1,
+            max_tokens=1000, response_format={"type": "json_object"},
+        )
+        data = json.loads(response.content)
+        facts, relations = data["facts"], data.get("relations", [])
+        # Invalid output must not acknowledge the turn or shift fact_index values.
+        if not isinstance(facts, list) or not isinstance(relations, list):
+            raise ValueError("Invalid extraction arrays")
+        for fact in facts:
+            if not isinstance(fact["content"], str) or not fact["content"].strip():
+                raise ValueError("Empty fact")
+        return facts, relations

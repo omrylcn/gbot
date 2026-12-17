@@ -23,17 +23,18 @@ def runner(db):
     instance = GraphRunner.__new__(GraphRunner)
     instance.config = Config()
     instance.db = db
+    instance._workers = {}
     instance._embedder = None
     return instance
 
 
 def add_turns(db, sid, count, tools=0):
     for i in range(count):
-        db.add_message(sid, "user", f"question {i}")
+        rows = [("user", f"question {i}", None, None)]
         for _ in range(tools):
-            db.add_message(sid, "assistant", "", tool_calls="[]")
-            db.add_message(sid, "tool", "large payload")
-        db.add_message(sid, "assistant", "answer")
+            rows.extend([("assistant", "", "[]", None), ("tool", "large payload", None, "c")])
+        rows.append(("assistant", "answer", None, None))
+        db.append_turn(sid, rows, remember=True)
 
 
 async def test_hot_path_counts_user_turns(runner, db):
@@ -42,7 +43,7 @@ async def test_hot_path_counts_user_turns(runner, db):
     service = MemoryService(db)
     service._extract_typed_facts = AsyncMock(return_value=([], []))
     runner._create_memory_service = lambda: service
-    runner._maybe_extract_facts("u", sid)
+    runner.schedule_memory("u", sid)
     await asyncio.sleep(0)
     messages = service._extract_typed_facts.await_args.args[0]
     assert [m["content"] for m in messages if m["role"] == "user"] == [
@@ -141,3 +142,57 @@ async def test_invalid_model_target_cannot_delete_another_users_fact(db):
     service._audn_decide = AsyncMock(return_value={"action": "delete", "target_fact_id": "other"})
     assert await service.process_temporal_notes("u") == 0
     assert db.get_fact("other")["valid_until"] is None
+
+
+async def test_retry_after_restart_and_flush_partial_tail(runner, db):
+    sid = db.create_session("u")
+    db.add_message(sid, "user", "legacy history")
+    add_turns(db, sid, 7, tools=2)
+    service = MemoryService(db)
+    runner._create_memory_service = lambda: service
+    service._extract_typed_facts = AsyncMock(
+        side_effect=[ValueError("bad response"), ([], []), ([], [])]
+    )
+    runner.schedule_memory("u", sid)
+    await runner._workers[sid]
+    assert db.pending_sessions(5) == [("u", sid)]
+    runner.db = MemoryStore(db.db_path)
+    runner.resume_memory()
+    await runner._workers[sid]
+    assert not db.pending_sessions(5)
+    db.end_session(sid)
+    runner.resume_memory()
+    await runner._workers[sid]
+    assert not db.pending_sessions(1)
+    calls = service._extract_typed_facts.await_args_list
+    assert calls[0] == calls[1]
+    assert [len(c.args[0]) for c in calls] == [10, 10, 4]
+    assert calls[-1].args[0][0]["content"] == "question 5"
+
+
+async def test_duplicate_worker_cannot_replay_turns(db):
+    sid = db.create_session("u")
+    add_turns(db, sid, 1)
+    ids, messages = db.next_turns("u", sid, 1)
+    assert db.next_turns("v", sid, 1) is None
+    service = MemoryService(db)
+    service._extract_typed_facts = AsyncMock(return_value=extraction("Ankara"))
+    for _ in range(2):
+        await service.extract_and_save("u", messages, session_id=sid, turn_ids=ids)
+    assert len(db.get_facts("u")) == 1
+    assert len(db.get_relations("u")) == 1
+    assert len(db.get_processing_log("u")) == 1
+
+
+async def test_bad_response_does_not_consume_turns(db, monkeypatch):
+    from langchain_core.messages import AIMessage
+
+    sid = db.create_session("u")
+    add_turns(db, sid, 1)
+    ids, messages = db.next_turns("u", sid, 1)
+    monkeypatch.setattr(
+        "gbot.core.providers.llm.achat", AsyncMock(return_value=AIMessage(content="bad"))
+    )
+    with pytest.raises(ValueError):
+        await MemoryService(db).extract_and_save("u", messages, session_id=sid, turn_ids=ids)
+    assert db.next_turns("u", sid, 1) == (ids, messages)

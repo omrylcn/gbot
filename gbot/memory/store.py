@@ -1038,6 +1038,13 @@ class MemoryStore:
                 ).fetchone()
         return dict(row) if row else None
 
+    def update_session_summary(self, session_id: str, summary: str) -> None:
+        with self._get_conn() as conn, conn:
+            conn.execute(
+                "UPDATE sessions SET summary = ? WHERE session_id = ? AND summary IS NULL",
+                (summary, session_id),
+            )
+
     def end_session(
         self,
         session_id: str,
@@ -1119,12 +1126,57 @@ class MemoryStore:
             conn.commit()
             return cursor.lastrowid or 0
 
+    def append_turn(self, session_id: str, rows: list[tuple], *, remember: bool) -> None:
+        """Store a complete turn and, when enabled, queue only its message IDs."""
+        with self._get_conn() as conn, conn:
+            ids = [
+                conn.execute(
+                    """INSERT INTO messages(session_id, role, content, tool_calls, tool_call_id)
+                       VALUES (?, ?, ?, ?, ?)""", (session_id, *row),
+                ).lastrowid
+                for row in rows
+            ]
+            if remember:
+                conn.execute(
+                    "INSERT INTO memory_turns(session_id, first_id, last_id) VALUES (?, ?, ?)",
+                    (session_id, ids[0], ids[-1]),
+                )
+
+    def pending_sessions(self, batch_size: int) -> list[tuple[str, str]]:
+        """Resume only explicitly queued turns, never replay legacy histories."""
+        with self._get_conn() as conn:
+            return [tuple(row) for row in conn.execute(
+                """SELECT s.user_id, s.session_id FROM memory_turns t
+                   JOIN sessions s USING(session_id) GROUP BY s.session_id
+                   HAVING count(*) >= ? OR s.ended_at IS NOT NULL ORDER BY min(first_id)""",
+                (batch_size,),
+            )]
+
+    def next_turns(self, user_id: str, session_id: str, size: int):
+        """Read one bounded batch in insertion order. Closed sessions drain their tail."""
+        with self._get_conn() as conn:
+            turns = conn.execute(
+                """SELECT t.first_id, s.ended_at FROM memory_turns t
+                   JOIN sessions s USING(session_id) WHERE s.user_id = ? AND s.session_id = ?
+                   ORDER BY t.first_id LIMIT ?""", (user_id, session_id, size),
+            ).fetchall()
+            if not turns or (len(turns) < size and not turns[0]["ended_at"]):
+                return None
+            messages = conn.execute(
+                """SELECT m.role, m.content FROM memory_turns t JOIN messages m
+                   ON m.session_id = t.session_id AND m.id BETWEEN t.first_id AND t.last_id
+                   WHERE t.session_id = ? AND t.first_id <= ?
+                   AND m.role IN ('user', 'assistant') AND m.content != '' ORDER BY m.id""",
+                (session_id, turns[-1]["first_id"]),
+            )
+            return [r[0] for r in turns], [dict(r) for r in messages]
+
     def get_session_messages(self, session_id: str) -> list[dict[str, Any]]:
         with self._get_conn() as conn:
             rows = conn.execute(
                 """SELECT role, content, tool_calls, tool_call_id, created_at
                    FROM messages WHERE session_id = ?
-                   ORDER BY created_at ASC""",
+                   ORDER BY id ASC""",
                 (session_id,),
             ).fetchall()
         return [dict(r) for r in rows]
@@ -1673,10 +1725,21 @@ class MemoryStore:
 
     def commit_memory(
         self, user_id: str, changes: list[writes.Change], *, note_id: int | None = None,
+        session_id: str | None = None, turn_ids: list[int] | None = None,
     ) -> bool:
         """Commit a batch and acknowledge its source together, or roll back both."""
         with self._get_conn() as conn, conn:
             conn.execute("BEGIN IMMEDIATE")
+            if turn_ids:
+                # A concurrent worker may have won while we were awaiting the LLM.
+                claimed = conn.execute(
+                    """DELETE FROM memory_turns WHERE session_id = ? AND first_id <= ?
+                       AND session_id IN (SELECT session_id FROM sessions WHERE user_id = ?)""",
+                    (session_id, turn_ids[-1], user_id),
+                )
+                if claimed.rowcount != len(turn_ids):
+                    conn.rollback()
+                    return False
             if note_id is not None:
                 claimed = conn.execute(
                     "DELETE FROM user_notes WHERE id = ? AND user_id = ? AND note_type = 'note'",
@@ -2749,6 +2812,14 @@ CREATE TABLE IF NOT EXISTS messages (
     FOREIGN KEY (session_id) REFERENCES sessions(session_id)
 );
 CREATE INDEX IF NOT EXISTS idx_messages_session ON messages(session_id, created_at);
+
+-- Durable extraction queue. No duplicate content or retroactive ingestion.
+CREATE TABLE IF NOT EXISTS memory_turns (
+    session_id TEXT NOT NULL REFERENCES sessions(session_id) ON DELETE CASCADE,
+    first_id INTEGER NOT NULL REFERENCES messages(id) ON DELETE CASCADE,
+    last_id INTEGER NOT NULL REFERENCES messages(id) ON DELETE CASCADE,
+    PRIMARY KEY (session_id, first_id)
+);
 
 -- 5. Agent memory (nanobot MEMORY.md → structured)
 CREATE TABLE IF NOT EXISTS agent_memory (

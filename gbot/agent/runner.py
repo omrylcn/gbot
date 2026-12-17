@@ -35,6 +35,7 @@ class GraphRunner:
         tools: list | ToolRegistry | None = None,
     ):
         self.config = config
+        self._workers: dict[str, asyncio.Task] = {}
         self.db = db
         if isinstance(tools, ToolRegistry):
             self.registry = tools
@@ -110,6 +111,8 @@ class GraphRunner:
             existing = self.db.get_session(session_id)
             if not existing:
                 self.db.create_session(user_id, channel, session_id=session_id)
+            elif existing["user_id"] != user_id:
+                raise ValueError("Session does not belong to this user")
             elif existing.get("ended_at") is not None:
                 logger.info(
                     f"Session {session_id} is closed, creating new session"
@@ -147,10 +150,15 @@ class GraphRunner:
         # 4. Extract response
         response = self._extract_response(state)
 
-        # 5. Save to SQLite (only NEW messages, skip loaded history + new HumanMessage)
-        self.db.add_message(session_id, "user", message)
-        new_start = len(history) + 1  # skip history + HumanMessage
-        self._save_ai_messages(session_id, state, skip=new_start)
+        # Commit the entire turn before making it visible to the extractor.
+        rows = [("user", message, None, None)]
+        for msg in state["messages"][len(history) + 1:]:
+            if isinstance(msg, AIMessage):
+                calls = json.dumps(msg.tool_calls) if msg.tool_calls else None
+                rows.append(("assistant", msg.content, calls, None))
+            elif isinstance(msg, ToolMessage):
+                rows.append(("tool", msg.content, None, msg.tool_call_id))
+        self.db.append_turn(session_id, rows, remember=self._memory_enabled and not skip_context)
 
         # 6. Token limit check
         token_count = state.get("token_count", 0)
@@ -160,7 +168,7 @@ class GraphRunner:
             await self._rotate_session(user_id, session_id)
         else:
             # Hot-path: extract memory facts every N user messages
-            self._maybe_extract_facts(user_id, session_id)
+            self.schedule_memory(user_id, session_id)
 
         return response, session_id
 
@@ -217,32 +225,37 @@ class GraphRunner:
                 return msg.content
         return ""
 
-    def _save_ai_messages(self, session_id: str, state: dict, skip: int = 0) -> None:
-        """Save new AI + tool messages to SQLite."""
-        for msg in state["messages"][skip:]:
-            if isinstance(msg, AIMessage):
-                tc = json.dumps(msg.tool_calls) if msg.tool_calls else None
-                self.db.add_message(session_id, "assistant", msg.content, tool_calls=tc)
-            elif isinstance(msg, ToolMessage):
-                self.db.add_message(
-                    session_id, "tool", msg.content, tool_call_id=msg.tool_call_id,
-                )
+    @property
+    def _memory_enabled(self) -> bool:
+        return self.config.memory.enabled and self.config.memory.extraction_every_n > 0
 
-    def _maybe_extract_facts(self, user_id: str, session_id: str) -> None:
-        """Fire-and-forget fact extraction every N user messages."""
-        mem_cfg = self.config.memory
-        if not mem_cfg.enabled:
+    def resume_memory(self) -> None:
+        """Resume interrupted extractions after restart."""
+        if self._memory_enabled:
+            for user_id, sid in self.db.pending_sessions(self.config.memory.extraction_every_n):
+                self.schedule_memory(user_id, sid)
+
+    def schedule_memory(self, user_id: str, session_id: str) -> None:
+        if not self._memory_enabled or session_id in self._workers:
             return
-        every_n = mem_cfg.extraction_every_n
-        if every_n <= 0:
-            return
-        msgs = self.db.get_session_messages(session_id)
-        user_count = sum(1 for m in msgs if m["role"] == "user")
-        if user_count > 0 and user_count % every_n == 0:
-            starts = [i for i, msg in enumerate(msgs) if msg["role"] == "user"]
-            llm_messages = self._prepare_summary_messages(msgs[starts[-every_n]:])
-            if llm_messages:
-                asyncio.create_task(self._extract_facts_bg(user_id, llm_messages, session_id))
+        self._workers[session_id] = asyncio.create_task(self._drain_memory(user_id, session_id))
+
+    async def _drain_memory(self, user_id: str, session_id: str) -> None:
+        size = self.config.memory.extraction_every_n
+        service = None
+        try:
+            while batch := self.db.next_turns(user_id, session_id, size):
+                ids, messages = batch
+                service = service or self._create_memory_service()
+                await service.extract_and_save(
+                    user_id, messages, session_id=session_id, turn_ids=ids,
+                    trigger="hot_path" if len(ids) == size else "session_close",
+                )
+                await service.process_temporal_notes(user_id)
+        except Exception as exc:
+            logger.warning("Memory batch remains queued for {}: {}", session_id, exc)
+        finally:
+            self._workers.pop(session_id, None)
 
     def _create_memory_service(self):
         """Create MemoryService with config, embedder, resolver, and (if
@@ -271,67 +284,19 @@ class GraphRunner:
             resolver=resolver, entity_compiler=compiler,
         )
 
-    async def _extract_facts_bg(
-        self, user_id: str, messages: list[dict], session_id: str
-    ) -> None:
-        """Background fact extraction (fire-and-forget)."""
-        try:
-            mem = self._create_memory_service()
-            stats = await mem.extract_and_save(
-                user_id, messages, session_id=session_id, trigger="hot_path",
-            )
-            # Also process temporal notes
-            await mem.process_temporal_notes(user_id)
-            if stats.get("facts_added", 0) or stats.get("facts_updated", 0):
-                logger.info(f"Hot-path memory: {stats}")
-        except Exception as e:
-            logger.warning(f"Hot-path extraction failed: {e}")
-
-    @staticmethod
-    def _prepare_summary_messages(
-        db_messages: list[dict],
-    ) -> list[dict[str, str]]:
-        """Convert DB messages to OpenAI-compatible chat format for
-        summarization. Filters out tool messages and empty content
-        for cleaner summaries.
-        """
-        result = []
-        for msg in db_messages:
-            if msg["role"] in ("user", "assistant") and msg.get("content"):
-                result.append({"role": msg["role"], "content": msg["content"]})
-        return result
-
     async def _rotate_session(self, user_id: str, session_id: str) -> None:
-        """Close session — MemoryService handles summary + extraction."""
-        logger.info(f"Token limit reached for session {session_id}, rotating")
+        """Close immediately. Summaries and fact extraction have independent windows."""
+        self.db.end_session(session_id, close_reason="token_limit")
+        if self.config.memory.enabled:
+            self.schedule_memory(user_id, session_id)
+            asyncio.create_task(self._summarize_session(user_id, session_id))
 
-        # Fire-and-forget: MemoryService summarizes, extracts, closes session
-        asyncio.create_task(
-            self._memory_process_session(user_id, session_id)
-        )
-
-    async def _memory_process_session(
-        self, user_id: str, session_id: str
-    ) -> None:
-        """Background task: MemoryService processes and closes session."""
-        try:
-            db_messages = self.db.get_recent_messages(session_id, limit=50)
-            llm_messages = self._prepare_summary_messages(db_messages)
-
-            mem = self._create_memory_service()
-            result = await mem.process_session(
-                user_id, llm_messages, session_id=session_id,
-            )
-            await mem.process_temporal_notes(user_id)
-            summary = result.get("summary", "")
-        except Exception as e:
-            logger.error(f"Memory processing failed for session {session_id}: {e}")
-            summary = ""
-
-        if not summary:
-            summary = "Session closed due to token limit (summary unavailable)."
-
-        self.db.end_session(
-            session_id, summary=summary, close_reason="token_limit"
-        )
-
+    async def _summarize_session(self, user_id: str, session_id: str) -> None:
+        messages = [
+            {"role": m["role"], "content": m["content"]}
+            for m in self.db.get_session_messages(session_id)
+            if m["role"] in ("user", "assistant") and m["content"]
+        ]
+        summary = await self._create_memory_service().summarize(messages[-50:])
+        if summary and not summary.startswith("Error calling LLM:"):
+            self.db.update_session_summary(session_id, summary)
