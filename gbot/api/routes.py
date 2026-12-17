@@ -42,6 +42,7 @@ async def chat(
             channel="api",
             message=body.message,
             session_id=body.session_id,
+            task=body.task,
         )
         return ChatResponse(response=response, session_id=session_id)
     except Exception as e:

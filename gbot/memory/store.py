@@ -139,6 +139,11 @@ class MemoryStore:
             retrieval.install_revisions(conn)
             conn.execute("PRAGMA user_version = 28")
 
+        if version < 29:
+            if "task_context" not in {r[1] for r in conn.execute("PRAGMA table_info(sessions)")}:
+                conn.execute("ALTER TABLE sessions ADD COLUMN task_context TEXT")
+            conn.execute("PRAGMA user_version = 29")
+
     _TASK_TABLES_SQL = """
         CREATE TABLE IF NOT EXISTS background_tasks (
             task_id TEXT PRIMARY KEY,
@@ -1073,7 +1078,7 @@ class MemoryStore:
         with self._get_conn() as conn:
             conn.execute(
                 """UPDATE sessions
-                   SET ended_at = CURRENT_TIMESTAMP, summary = ?, close_reason = ?
+                   SET ended_at = CURRENT_TIMESTAMP, summary = ?, close_reason = ?, task_context = NULL
                    WHERE session_id = ?""",
                 (summary, close_reason, session_id),
             )
@@ -1145,7 +1150,9 @@ class MemoryStore:
             conn.commit()
             return cursor.lastrowid or 0
 
-    def append_turn(self, session_id: str, rows: list[tuple], *, remember: bool) -> None:
+    def append_turn(
+        self, session_id: str, rows: list[tuple], *, remember: bool, task: str | None = None,
+    ) -> None:
         """Store a complete turn and, when enabled, queue only its message IDs."""
         with self._get_conn() as conn, conn:
             ids = [
@@ -1155,6 +1162,11 @@ class MemoryStore:
                 ).lastrowid
                 for row in rows
             ]
+            if task is not None:
+                conn.execute(
+                    "UPDATE sessions SET task_context = ? WHERE session_id = ? AND ended_at IS NULL",
+                    (task or None, session_id),
+                )
             if remember:
                 conn.execute(
                     "INSERT INTO memory_turns(session_id, first_id, last_id) VALUES (?, ?, ?)",

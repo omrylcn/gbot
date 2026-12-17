@@ -96,3 +96,30 @@ async def test_refresh_after_write_reuses_after_read_and_binds_user(db, monkeypa
     assert db.get_fact("f")["access_count"] == 2
     assert not db.get_preferences("v")
     assert db.get_preferences("u")["theme"] == "ultramarine"
+
+
+async def test_task_reuse_clear_and_isolation(db, monkeypatch):
+    from gbot.agent.runner import GraphRunner
+    from gbot.memory.models import TaskContext
+
+    cfg = Config()
+    cfg.memory.extraction_every_n = 10
+    db.set_user_role("u", "member")
+    llm = AsyncMock(return_value=AIMessage(content="ok"))
+    monkeypatch.setattr("gbot.agent.nodes.llm_provider.achat", llm)
+    runner = GraphRunner(cfg, db, tools=[])
+    db.add_fact("fact17", "u", "E17 result 0.144")
+    task = TaskContext(goal="evaluate", constraints=["TR only"], references=["E17"])
+    _, sid = await runner.process("u", "api", "start", task=task)
+    await runner.process("u", "api", "continue", sid)
+    await runner.process("u", "api", "reset", sid, task=TaskContext())
+    await runner.process("u", "api", "next", sid)
+    messages = [c.kwargs["messages"] for c in llm.await_args_list]
+    assert ["TR only" in m[-1]["content"] for m in messages] == [True, True, False, False]
+    assert "0.144" in str(messages[1][0])
+    assert "TR only" not in str(db.get_session_messages(sid))
+    assert db.get_session(sid)["task_context"] is None
+    with pytest.raises(ValueError, match="Session"):
+        await runner.process("v", "api", "continue", sid)
+    db.end_session(sid)
+    assert "TR only" not in str(db.next_turns("u", sid, 10))

@@ -7,6 +7,7 @@ from loguru import logger
 
 from gbot.agent.runner import GraphRunner
 from gbot.core.config.schema import Config
+from gbot.memory.models import TaskContext
 from gbot.memory.store import MemoryStore
 
 router = APIRouter()
@@ -145,6 +146,7 @@ async def ws_chat(ws: WebSocket, token: str | None = Query(None)):
                     channel="ws",
                     message=message,
                     session_id=session_id,
+                    task=TaskContext.model_validate(data["task"]) if data.get("task") is not None else None,
                 )
                 await ws.send_json({
                     "type": "chat",

@@ -44,7 +44,7 @@ def make_nodes(config: Config, db: MemoryStore, tools: list | None = None, embed
             from langchain_core.messages import HumanMessage
             for msg in reversed(state.get("messages", [])):
                 if isinstance(msg, HumanMessage) and msg.content:
-                    last_msg = msg.content
+                    last_msg = msg.additional_kwargs.get("memory_query", msg.content)
                     break
             prompt = ctx_builder.build(
                 state["user_id"], context_layers=layers, last_message=last_msg

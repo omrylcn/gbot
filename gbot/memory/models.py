@@ -2,10 +2,9 @@
 
 from __future__ import annotations
 
-from typing import Any
+from typing import Annotated, Any
 
 from pydantic import BaseModel, Field
-
 
 # ════════════════════════════════════════════════════════════
 # DOMAIN MODELS
@@ -37,8 +36,21 @@ class ItemCard(BaseModel):
 # ════════════════════════════════════════════════════════════
 
 
+class TaskContext(BaseModel, extra="forbid"):
+    """Explicit session-local instructions. An empty object clears the current task."""
+
+    goal: str = Field(default="", max_length=512)
+    constraints: list[Annotated[str, Field(max_length=256)]] = Field(
+        default_factory=list, max_length=8,
+    )
+    references: list[Annotated[str, Field(max_length=80)]] = Field(
+        default_factory=list, max_length=8,
+    )
+
+
 class ChatRequest(BaseModel):
     message: str
+    task: TaskContext | None = None
     user_id: str | None = None
     session_id: str | None = None
 

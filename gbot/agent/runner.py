@@ -13,6 +13,7 @@ from gbot.agent.permissions import get_allowed_tools, get_context_layers, get_ma
 from gbot.agent.tools import ToolRegistry, make_tools
 from gbot.core.config.schema import Config
 from gbot.core.providers.llm import setup_provider
+from gbot.memory.models import TaskContext
 from gbot.memory.store import MemoryStore
 
 
@@ -67,6 +68,7 @@ class GraphRunner:
         message: str,
         session_id: str | None = None,
         skip_context: bool = False,
+        task: TaskContext | None = None,
     ) -> tuple[str, str]:
         """Process a user message and return (response, session_id).
 
@@ -98,9 +100,11 @@ class GraphRunner:
         # 1. Session — client provides session_id, or we create one
         #    Guest users: enforce single session limit
         max_sess = get_max_sessions(role)
+        previous_task = None
         if session_id is None:
             if max_sess == 1:
                 active = self.db.get_active_session(user_id)
+                previous_task = (active or {}).get("task_context")
                 session_id = (
                     active["session_id"] if active
                     else self.db.create_session(user_id, channel)
@@ -118,6 +122,20 @@ class GraphRunner:
                     f"Session {session_id} is closed, creating new session"
                 )
                 session_id = self.db.create_session(user_id, channel)
+            else:
+                previous_task = existing.get("task_context")
+
+        # A task stays in the user role. Never persist it in the conversation
+        # transcript used by long-term extraction or session summarization.
+        task_update = None
+        if task is not None and not skip_context:
+            task_update = task.model_dump_json(exclude_defaults=True) if task != TaskContext() else ""
+        focus = task_update if task_update is not None else previous_task
+        request = query = message
+        if focus and not skip_context:
+            refs = TaskContext.model_validate_json(focus).references
+            query = " ".join([*refs, message])
+            request = f"Current task (this session only): {focus}\n{message}"
 
         # 2. Load history → LangChain messages
         history = self._load_history(session_id)
@@ -127,8 +145,8 @@ class GraphRunner:
         # inline temporal tags relative to history.
         from datetime import datetime
         new_user_msg = HumanMessage(
-            content=message,
-            additional_kwargs={"timestamp": datetime.now().isoformat()},
+            content=request,
+            additional_kwargs={"timestamp": datetime.now().isoformat(), "memory_query": query},
         )
 
         # 3. Run graph
@@ -158,7 +176,9 @@ class GraphRunner:
                 rows.append(("assistant", msg.content, calls, None))
             elif isinstance(msg, ToolMessage):
                 rows.append(("tool", msg.content, None, msg.tool_call_id))
-        self.db.append_turn(session_id, rows, remember=self._memory_enabled and not skip_context)
+        self.db.append_turn(
+            session_id, rows, remember=self._memory_enabled and not skip_context, task=task_update,
+        )
 
         # 6. Token limit check
         token_count = state.get("token_count", 0)
