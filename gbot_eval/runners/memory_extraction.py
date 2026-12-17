@@ -12,6 +12,8 @@ import json
 
 try:
     from gbot.agent.profiles import get_agent_md
+    from gbot.core.config.schema import MemoryConfig
+    from gbot.memory.ontology import Ontology
     _GBOT_AVAILABLE = True
 except ImportError:
     get_agent_md = None  # type: ignore
@@ -45,6 +47,8 @@ class MemoryExtractionRunner(Runner):
             )
         system_prompt = (get_agent_md("memory") if get_agent_md else "") or ""
 
+        ontology = Ontology.load(MemoryConfig().schema_path)
+        system_prompt += "\n\n" + ontology.instructions
         messages = [
             {"role": "system", "content": system_prompt},
             *case["conversation"],
@@ -68,6 +72,7 @@ class MemoryExtractionRunner(Runner):
         )
 
         facts, relations, parse_error = _parse_facts(call)
+        relations = [r for r in relations if ontology.edge(r, len(facts))]
         f_recall = extraction_recall(case.get("expected_facts", []), facts)
         r_recall = relation_recall(case.get("expected_relations", []), relations)
         c_acc = category_accuracy(case.get("expected_facts", []), facts)

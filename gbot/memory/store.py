@@ -120,6 +120,17 @@ class MemoryStore:
             conn.executescript(writes.EVIDENCE_SCHEMA)
             conn.execute("PRAGMA user_version = 25")
 
+        if version < 26:
+            for table, fields in (
+                ("memory_relations", ("source_type", "target_type")),
+                ("memory_facts", ("schema_revision", "source_turns")),
+            ):
+                existing = {r[1] for r in conn.execute(f"PRAGMA table_info({table})")}
+                for field in fields:
+                    if field not in existing:
+                        conn.execute(f"ALTER TABLE {table} ADD COLUMN {field} TEXT")
+            conn.execute("PRAGMA user_version = 26")
+
     _TASK_TABLES_SQL = """
         CREATE TABLE IF NOT EXISTS background_tasks (
             task_id TEXT PRIMARY KEY,

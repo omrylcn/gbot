@@ -379,6 +379,7 @@ class MemoryConfig(BaseModel):
 
     enabled: bool = True
     model: str = ""  # empty → falls back to assistant.model
+    schema_path: Path = Path("workspace/memory_schema.md")
     extraction_every_n: int = 5
     max_facts_per_user: int = 500
     embedding: MemoryEmbeddingConfig = Field(default_factory=MemoryEmbeddingConfig)

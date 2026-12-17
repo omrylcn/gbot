@@ -44,7 +44,7 @@ class MemoryAudnRunner(Runner):
         user_prompt = (
             f"EXISTING facts:\n{existing_str}\n\n"
             f"NEW fact: {case['new_fact']}\n\n"
-            "Compare and decide: ADD, UPDATE, or NOOP?"
+            "Compare and decide: ADD, UPDATE, DELETE, or NOOP?"
         )
         messages = [
             {"role": "system", "content": system_prompt},

@@ -23,6 +23,7 @@ from gbot.agent.profiles import get_agent_md
 from gbot.core.config.schema import MemoryConfig
 from gbot.core.providers import llm as llm_provider
 from gbot.memory.embedder import MemoryEmbedder
+from gbot.memory.ontology import Ontology
 from gbot.memory.store import MemoryStore
 from gbot.memory.writes import Change
 
@@ -62,6 +63,7 @@ class MemoryService:
         self.resolver = resolver
         self.entity_compiler = entity_compiler
         self._system_prompt = get_agent_md("memory") or ""
+        self.ontology = Ontology.load((config or MemoryConfig()).schema_path)
         update_model = config.update.model if config else ""
         self._update_model = update_model or self.model
 
@@ -139,7 +141,7 @@ class MemoryService:
         changes = [
             await self._prepare_change(
                 user_id, fact, tuple(edges.get(index, ())),
-                source_session=session_id, source_channel=channel,
+                source_session=session_id, source_channel=channel, source_turns=turn_ids,
             )
             for index, fact in enumerate(raw_facts)
         ]
@@ -190,24 +192,22 @@ class MemoryService:
 
         return stats
 
-    def _group_relations(self, user_id, facts, relations):
-        """Map model-local indices to facts before assigning persistent IDs."""
-        grouped = {}
-        for rel in relations:
-            index = rel.get("fact_index")
-            if index is None and len(facts) == 1:
-                index = 0
-            if type(index) is not int or not 0 <= index < len(facts):
-                logger.warning("Skipping relation without unambiguous evidence")
+    def _group_relations(
+        self, user_id: str, facts: list[dict], relations: list[dict],
+    ) -> dict[int, list[dict[str, str]]]:
+        grouped: dict[int, list[dict[str, str]]] = {}
+        for raw in relations:
+            parsed = self.ontology.edge(raw, len(facts)) if isinstance(raw, dict) else None
+            if not parsed:
+                logger.warning("Skipping unsupported relation or missing evidence")
                 continue
-            src, tgt = rel["source"], rel["target"]
-            grouped.setdefault(index, []).append({
-                "source_entity": src,
-                "target_entity": tgt,
-                "relation": rel["relation"],
-                "canonical_source": self.resolver.canonicalize(user_id, src) if self.resolver else src,
-                "canonical_target": self.resolver.canonicalize(user_id, tgt) if self.resolver else tgt,
-            })
+            index, edge = parsed
+            for side in ("source", "target"):
+                name = edge[f"{side}_entity"]
+                edge[f"canonical_{side}"] = (
+                    self.resolver.canonicalize(user_id, name) if self.resolver else name
+                )
+            grouped.setdefault(index, []).append(edge)
         return grouped
 
     async def _prepare_change(
@@ -240,7 +240,7 @@ class MemoryService:
             confidence=float(fact.get("confidence", 0.8)),
             importance=float(fact.get("importance", 0.5)),
             keywords=fact.get("keywords"), category=fact.get("category"),
-            embedding=embedding, **origin,
+            embedding=embedding, schema_revision=self.ontology.revision, **origin,
         )
         return Change(action, target, record, relations)
 
@@ -359,8 +359,9 @@ class MemoryService:
         if not self._system_prompt:
             raise ValueError("Memory agent prompt unavailable")
 
+        contract = self._system_prompt + "\n\n" + self.ontology.instructions
         extraction_messages = [
-            {"role": "system", "content": self._system_prompt},
+            {"role": "system", "content": contract},
             *messages,
             {"role": "user", "content": "Extract typed facts from this conversation as JSON."},
         ]
@@ -371,6 +372,8 @@ class MemoryService:
         )
         data = json.loads(response.content)
         facts, relations = data["facts"], data.get("relations", [])
+        if relations and not facts:
+            raise ValueError("Relations require supporting facts")
         # Invalid output must not acknowledge the turn or shift fact_index values.
         if not isinstance(facts, list) or not isinstance(relations, list):
             raise ValueError("Invalid extraction arrays")

@@ -86,13 +86,15 @@ def insert_fact(
     keywords: list[str] | None = None,
     category: str | None = None,
     embedding: list[float] | None = None,
+    schema_revision: str | None = None,
+    source_turns: list[int] | None = None,
 ) -> None:
     cursor = conn.execute(
         """INSERT INTO memory_facts
            (fact_id, user_id, content, fact_type, source,
             source_session, source_channel, confidence, importance,
-            keywords, category)
-           VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
+            keywords, category, schema_revision, source_turns)
+           VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
         (
             fact_id,
             user_id,
@@ -105,6 +107,8 @@ def insert_fact(
             importance,
             json.dumps(keywords) if keywords else None,
             category,
+            schema_revision,
+            json.dumps(source_turns) if source_turns else None,
         ),
     )
     # Store embedding in vec table (same transaction)
@@ -155,18 +159,22 @@ def insert_relation(
     source_fact: str | None = None,
     canonical_source: str | None = None,
     canonical_target: str | None = None,
+    source_type: str | None = None,
+    target_type: str | None = None,
 ) -> None:
     row = conn.execute(
         """INSERT INTO memory_relations
                (relation_id, user_id, source_entity, relation,
                 target_entity, canonical_source, canonical_target,
-                confidence, source_fact)
-           VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+                confidence, source_fact, source_type, target_type)
+           VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
            ON CONFLICT(user_id, source_entity, relation, target_entity)
                WHERE valid_until IS NULL
                DO UPDATE SET
                    confidence = excluded.confidence,
                    source_fact = COALESCE(excluded.source_fact, memory_relations.source_fact),
+                   source_type = COALESCE(excluded.source_type, memory_relations.source_type),
+                   target_type = COALESCE(excluded.target_type, memory_relations.target_type),
                    canonical_source = excluded.canonical_source,
                    canonical_target = excluded.canonical_target
            RETURNING relation_id""",
@@ -180,6 +188,8 @@ def insert_relation(
             canonical_target,
             confidence,
             source_fact,
+            source_type,
+            target_type,
         ),
     ).fetchone()
     if source_fact:

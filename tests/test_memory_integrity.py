@@ -196,3 +196,33 @@ async def test_bad_response_does_not_consume_turns(db, monkeypatch):
     with pytest.raises(ValueError):
         await MemoryService(db).extract_and_save("u", messages, session_id=sid, turn_ids=ids)
     assert db.next_turns("u", sid, 1) == (ids, messages)
+
+
+async def test_schema_drives_prompt_and_persisted_types(db, monkeypatch, tmp_path):
+    import json
+
+    from langchain_core.messages import AIMessage
+
+    cfg = Config().memory
+    cfg.schema_path = tmp_path / "contract.md"
+    cfg.schema_path.write_text("---\nrelations:\n  tests: [Experiment, Model]\n---\nTest rules")
+    valid = {"source": "E17", "relation": "tests", "target": "M1", "fact_index": 1}
+    answer = {
+        "facts": [{"content": "unrelated"}, {"content": "E17 tested M1"}],
+        "relations": [
+            valid,
+            {**valid, "target": "bad", "target_type": "Person"},
+            {**valid, "relation": "runs"},
+            {**valid, "fact_index": -1},
+        ],
+    }
+    llm = AsyncMock(return_value=AIMessage(content=json.dumps(answer)))
+    monkeypatch.setattr("gbot.core.providers.llm.achat", llm)
+    await MemoryService(db, config=cfg).extract_and_save("u", [])
+    assert "Test rules" in llm.await_args.args[0][0]["content"]
+    (edge,) = db.get_relations("u")
+    assert (edge["source_type"], edge["target_type"]) == ("Experiment", "Model")
+    source = db.get_fact(edge["source_fact"])
+    assert source["content"] == "E17 tested M1"
+    assert source["schema_revision"] == MemoryService(db, config=cfg).ontology.revision
+    assert len(db.get_facts("u")) == 2

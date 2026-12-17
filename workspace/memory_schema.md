@@ -1,3 +1,21 @@
+---
+relations:
+  works_at: [Person, Organization]
+  works_with: [Person, Person]
+  lives_in: [Person, Place]
+  owns: [Person, Thing]
+  married_to: [Person, Person]
+  partner_of: [Person, Person]
+  knows: [Person, Person]
+  uses: [Person, Tool]
+  studies: [Person, Subject]
+  visits: [Person, Place]
+  tests: [Experiment, Model]
+  evaluated_on: [Experiment, Dataset]
+  belongs_to: [Experiment, Project]
+  runs: [Deployment, Model]
+  deployed_for: [Deployment, Project]
+---
 # Memory Schema — Extraction Contract
 
 This file defines the extraction contract that the memory agent uses when
@@ -18,15 +36,16 @@ The extractor returns a single JSON object:
 {
   "facts": [
     {
-      "content": "...",
-      "type": "semantic | episodic | preference | procedural | style",
-      "confidence": 0.0-1.0,
-      "category": "<one of the categories below>",
+      "content": "Experiment E17 tested Moonshine.",
+      "type": "semantic",
+      "confidence": 1.0,
+      "category": "tech",
       "keywords": ["...", "..."]
     }
   ],
   "relations": [
-    {"fact_index": 0, "source": "<entity>", "relation": "<relation>", "target": "<entity>"}
+    {"fact_index": 0, "source": "E17", "source_type": "Experiment",
+     "relation": "tests", "target": "Moonshine", "target_type": "Model"}
   ]
 }
 ```
@@ -36,6 +55,8 @@ If nothing is worth extracting, return `{"facts": [], "relations": []}`.
 ---
 
 ## Fact types
+
+Choose one type per fact. Confidence is a number between 0 and 1.
 
 | Type | What it captures | Decay rate |
 |------|------------------|------------|
@@ -93,25 +114,14 @@ Tone facts age very slowly; the decay table reflects that.
 Every relation must reference its supporting fact in this response via
 a zero-based `fact_index`. Emit the supporting fact even for persistent bonds.
 
-Use one of these standard relations whenever possible. Custom relations
-are accepted but discouraged — they fragment the graph.
+Use only relations declared in the YAML header. The pair is the ordered
+source and target type. Include both types in each relation. Preserve observations
+without a matching relation as facts. Use the original direction of the claim.
 
-| Relation | Direction | Example |
-|----------|-----------|---------|
-| `works_at` | person → org | Ömer → works_at → HangiKredi |
-| `works_with` | person → person | Ömer → works_with → Murat |
-| `lives_in` | person → place | Ömer → lives_in → İstanbul |
-| `owns` | person → thing/animal | Ömer → owns → Pamuk |
-| `married_to` | person → person | Ömer → married_to → Ayşe |
-| `partner_of` | person → person | Ömer → partner_of → Zeynep |
-| `knows` | person → person | Ömer → knows → Zeynep |
-| `uses` | person → tool | Ömer → uses → Python |
-| `studies` | person → subject | Ömer → studies → Django |
-| `visits` | person → place | Zeynep → visits → Akasya AVM |
-
-Relations are stored bidirectionally where it makes semantic sense
-(`married_to`), but the source/target ordering should reflect what was
-**explicitly stated** in the conversation.
+A recorded experiment can have a durable link to a tested model or dataset.
+Testing a model is never evidence that a deployment runs it. A constraint for
+the current task alone is not a persistent preference. Do not infer a general
+procedure from a single successful run.
 
 ### When to extract a relation (vs episodic-only)
 
@@ -197,8 +207,5 @@ for `add` and `noop`.
 
 ---
 
-This schema is editable. Updating it:
-
-1. Edit `workspace/memory_schema.md`.
-2. Restart the bot (or wait for the next agent profile reload — Faz 22E).
-3. Next extraction call honors the new contract.
+Edit this file to change the extraction contract. New extraction services
+read the current version. Each new fact records its schema fingerprint.
