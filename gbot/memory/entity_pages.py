@@ -314,6 +314,13 @@ class EntityPageCompiler:
         if not content_md:
             return None
 
+        # An invalidation can land during the model call. Do not publish
+        # a synthesis if its evidence set changed while it was in flight.
+        if (self._gather_relations(user_id, canonical) != relations
+                or {f["fact_id"] for f in self._gather_facts(user_id, surface_forms)}
+                != {f["fact_id"] for f in facts}):
+            return None
+
         sections = self._parse_sections(content_md)
         old_sections = (
             json.loads(existing["sections"]) if existing and existing.get("sections") else {}
@@ -609,7 +616,7 @@ class EntityPageCompiler:
         self, user_id: str, canonical: str
     ) -> list[dict[str, Any]]:
         """All valid relations involving the canonical entity."""
-        return self.db.get_relations(user_id, canonical=canonical, limit=50)
+        return self.db.get_relations(user_id, canonical=canonical, limit=50, verified_only=True)
 
     @staticmethod
     def _format_facts(facts: list[dict[str, Any]]) -> str:

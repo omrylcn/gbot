@@ -161,3 +161,31 @@ def test_obsidian_sync_preserves_manual_edits(db, tmp_path):
     db.upsert_entity_page("u", "Omnelo", "v3")
     assert syncer.run("u")["conflicts"] == ["Omnelo.md"]
     assert path.read_text() == "human edit"
+
+
+def test_legacy_relation_is_inspectable_but_cannot_override_current_facts(db):
+    db.add_relation("old", "u", "Deniz", "lives_in", "Istanbul", canonical_source="Deniz")
+    db.add_fact("new", "u", "Deniz lives in Ankara")
+    assert db.get_relations("u")[0]["target_entity"] == "Istanbul"
+    prompt = ContextBuilder(Config(), db).build("u", last_message="Deniz")
+    assert "Ankara" in prompt
+    assert "Istanbul" not in prompt
+
+
+def test_upgrade_invalidates_only_unverifiable_pages(db):
+    db.add_fact("f", "u", "Ada uses Python")
+    db.add_relation("r", "u", "Ada", "uses", "Python", source_fact="f")
+    db.add_relation("old", "u", "Ada", "uses", "Other")
+    db.upsert_entity_page("u", "Ada", "valid", source_fact_ids=["f"], source_relation_ids=["r"])
+    db.upsert_entity_page("u", "Other", "no source", source_relation_ids=["old"])
+    db.upsert_entity_page("u", "Gone", "removed", source_fact_ids=["missing"])
+    db.upsert_entity_page("u", "Broken", "invalid")
+    with db._get_conn() as conn:
+        conn.execute("PRAGMA user_version = 29")
+        conn.execute("UPDATE memory_entity_pages SET source_fact_ids = '' WHERE entity_canonical = 'Broken'")
+        conn.commit()
+    for _ in range(2):
+        db = MemoryStore(db.db_path)
+        assert not db.get_entity_page("u", "Ada")["stale"]
+        for entity in ("Other", "Gone", "Broken"):
+            assert db.get_entity_page("u", entity)["stale"]

@@ -144,6 +144,35 @@ class MemoryStore:
                 conn.execute("ALTER TABLE sessions ADD COLUMN task_context TEXT")
             conn.execute("PRAGMA user_version = 29")
 
+        if version < 30:
+            # Keep historical triples for inspection. A page citing an
+            # unverified edge cannot stand in for current evidence.
+            conn.execute("""
+                UPDATE memory_entity_pages AS p SET stale = 1
+                WHERE NOT json_valid(coalesce(p.source_fact_ids, '[]'))
+                OR NOT json_valid(coalesce(p.source_relation_ids, '[]'))
+                OR EXISTS (
+                    SELECT 1 FROM json_each(p.source_fact_ids) ref
+                    WHERE NOT EXISTS (
+                        SELECT 1 FROM memory_facts f
+                        WHERE f.fact_id = ref.value AND f.user_id = p.user_id
+                          AND f.valid_until IS NULL AND f.state IN ('active', 'weak')
+                    )
+                ) OR EXISTS (
+                    SELECT 1 FROM json_each(p.source_relation_ids) ref
+                    WHERE NOT EXISTS (
+                        SELECT 1 FROM memory_evidence e
+                        JOIN memory_facts f USING(fact_id)
+                        JOIN memory_relations r USING(relation_id)
+                        WHERE e.relation_id = ref.value AND r.user_id = p.user_id
+                          AND f.user_id = p.user_id
+                          AND r.valid_until IS NULL AND f.valid_until IS NULL
+                          AND f.state IN ('active', 'weak')
+                    )
+                )
+            """)
+            conn.execute("PRAGMA user_version = 30")
+
     _TASK_TABLES_SQL = """
         CREATE TABLE IF NOT EXISTS background_tasks (
             task_id TEXT PRIMARY KEY,
@@ -2270,6 +2299,7 @@ class MemoryStore:
         entity: str | None = None,
         canonical: str | None = None,
         limit: int = 200,
+        *, verified_only: bool = False,
     ) -> list[dict[str, Any]]:
         """Get valid relations for a user.
 
@@ -2293,15 +2323,15 @@ class MemoryStore:
             rows = conn.execute(
                 f"""SELECT r.* FROM memory_relations r
                     WHERE r.user_id = ? AND r.valid_until IS NULL {condition}
-                      AND (r.source_fact IS NULL OR EXISTS (
+                      AND (EXISTS (
                         SELECT 1 FROM memory_evidence e JOIN memory_facts f USING(fact_id)
                         WHERE e.relation_id = r.relation_id AND f.user_id = r.user_id
                           AND f.valid_until IS NULL AND f.state IN ('active', 'weak')
-                      ) OR NOT EXISTS (
+                      ) OR (? = 0 AND NOT EXISTS (
                         SELECT 1 FROM memory_evidence e WHERE e.relation_id = r.relation_id
-                      ))
+                      )))
                     ORDER BY r.rowid DESC LIMIT ?""",
-                (*params, limit),
+                (*params, verified_only, limit),
             )
             return [dict(row) for row in rows]
 

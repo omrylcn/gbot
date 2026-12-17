@@ -12,6 +12,7 @@ Uses the 'memory' agent profile from agents.yaml for LLM prompts.
 
 from __future__ import annotations
 
+import asyncio
 import json
 import time
 import uuid
@@ -180,10 +181,8 @@ class MemoryService:
         # Faz 22J — extended ripple: scan fact content for known canonicals
         # so a single new fact can touch multiple pages (Karpathy "10-15"
         # pattern) without an explicit relation tying them.
-        if (added or updated or deleted) and self.entity_compiler:
-            touched = self._collect_touched_entities(
-                user_id, raw_relations, raw_facts,
-            )
+        if (added or updated or deleted) and self.entity_compiler and self.entity_compiler.enabled:
+            touched = self._collect_touched_entities(user_id, changes)
             for canonical in touched:
                 try:
                     await self.entity_compiler.enqueue(user_id, canonical)
@@ -215,7 +214,9 @@ class MemoryService:
     ) -> Change:
         """Resolve the decision outside the transaction. Never trust model-supplied IDs."""
         content = fact["content"].strip()
-        embedding = self.embedder.embed(content) if self.embedder else None
+        embedding = await asyncio.to_thread(self.embedder.embed, content) if self.embedder else None
+        if embedding and not any(embedding):
+            embedding = None
         candidates = self.db.search_similar_facts(user_id, embedding, top_k=5) if embedding else []
         action, target = "add", None
         if candidates:
@@ -244,64 +245,20 @@ class MemoryService:
         )
         return Change(action, target, record, relations)
 
-    def _collect_touched_entities(
-        self,
-        user_id: str,
-        raw_relations: list[dict[str, Any]],
-        raw_facts: list[dict[str, Any]] | None = None,
-    ) -> set[str]:
-        """Canonical entity names mentioned by the latest extraction.
-
-        Two sources combined:
-        1. Relations — every source/target canonical (always).
-        2. **Faz 22J ripple**: scan fact ``content`` against the known
-           canonical pool from ``memory_entity_pages``; a fact that
-           mentions "Zeynep" causes the Zeynep page to recompile even
-           if the extracted relations don't reference her explicitly.
-
-        Capped at ``memory.entity_pages.max_ripple_per_extraction`` so a
-        long article touching every canonical doesn't trigger a compile
-        storm. Sorted by mention strength (relations first, then richer
-        canonicals).
-        """
-        touched: set[str] = set()
-        # 1. Relations (legacy path) — always counted, no cap.
-        for rel in raw_relations:
-            for surface in (rel.get("source"), rel.get("target")):
-                if not surface:
-                    continue
-                if self.resolver:
-                    canonical = self.resolver.canonicalize(user_id, surface)
-                else:
-                    canonical = surface
-                if canonical:
-                    touched.add(canonical)
-
-        # 2. Fact-content ripple.
-        page_cfg = getattr(self.config, "entity_pages", None) if self.config else None
-        ripple_cap = (
-            getattr(page_cfg, "max_ripple_per_extraction", 12) if page_cfg else 12
-        )
-        if raw_facts and ripple_cap > 0:
-            try:
-                known = self.db.list_canonical_entities(user_id) or []
-            except Exception:
-                known = []
-            # Substring scan — case-insensitive, longest-first so "Akasya
-            # AVM" wins over "Akasya". Skip entities already touched via
-            # relations to save work.
-            for canonical in sorted(known, key=len, reverse=True):
-                if not canonical or canonical in touched:
-                    continue
-                if len(touched) >= ripple_cap:
-                    break
-                hay = canonical.lower()
-                for fact in raw_facts:
-                    body = (fact.get("content") or "").lower()
-                    if hay in body:
-                        touched.add(canonical)
-                        break
-
+    def _collect_touched_entities(self, user_id: str, changes: list[Change]) -> set[str]:
+        """Only accepted facts and validated edges can trigger wiki updates."""
+        touched = {
+            edge[key] for change in changes for edge in change.relations
+            for key in ("canonical_source", "canonical_target") if edge[key]
+        }
+        limit = self.config.entity_pages.max_ripple_per_extraction if self.config else 12
+        texts = [change.fact["content"].casefold() for change in changes if change.fact]
+        known = self.db.list_canonical_entities(user_id)
+        for name in sorted(known, key=lambda item: (-len(item), item)):
+            if len(touched) >= limit:
+                break
+            if any(name.casefold() in text for text in texts):
+                touched.add(name)
         return touched
 
     async def _audn_decide(

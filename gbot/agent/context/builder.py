@@ -740,7 +740,7 @@ class ContextBuilder:
 
         lines: list[str] = []
         for ent in entities:
-            rels = self.db.get_relations(user_id, canonical=ent, limit=max_per_entity)
+            rels = self.db.get_relations(user_id, canonical=ent, limit=max_per_entity, verified_only=True)
             if not rels:
                 continue
             ent_lines: list[str] = []
@@ -906,7 +906,7 @@ class ContextBuilder:
             if entities_set:
                 try:
                     neighbours = self.db.get_relations(
-                        user_id, canonical=ent, limit=20,
+                        user_id, canonical=ent, limit=20, verified_only=True,
                     )
                 except Exception:
                     neighbours = []

@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 from typing import Any
 
 from langchain_core.messages import AIMessage, SystemMessage
@@ -46,8 +47,8 @@ def make_nodes(config: Config, db: MemoryStore, tools: list | None = None, embed
                 if isinstance(msg, HumanMessage) and msg.content:
                     last_msg = msg.additional_kwargs.get("memory_query", msg.content)
                     break
-            prompt = ctx_builder.build(
-                state["user_id"], context_layers=layers, last_message=last_msg
+            prompt = await asyncio.to_thread(
+                ctx_builder.build, state["user_id"], context_layers=layers, last_message=last_msg
             )
             logger.debug(
                 f"Context built for user {state['user_id']} "
@@ -61,7 +62,10 @@ def make_nodes(config: Config, db: MemoryStore, tools: list | None = None, embed
         # for Anthropic/Gemini via OpenRouter's content-block forwarding.
         refresh = {}
         revision = state.get("memory_revision")
-        if state["iteration"] and revision is not None and db.memory_revision(state["user_id"]) != revision:
+        if (
+            state["iteration"] and revision is not None
+            and db.memory_revision(state["user_id"]) != revision
+        ):
             refresh = await load_context(state)
         system_msg = _build_system_message(refresh.get("system_prompt", state["system_prompt"]), config)
 
